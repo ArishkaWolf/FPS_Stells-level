@@ -26,6 +26,9 @@
 #include "StealthGameMode.h"
 #include "StealthPlayerController.h"
 #include "StealthDoor.h"
+#include "StealthAIController.h"
+#include "Sound/SoundMix.h"
+#include "Sound/SoundClass.h"
 #include "StealthArmsAnimInstance.h"
 #include "StealthInteractable.h"
 #include "StealthSupplyPickup.h"
@@ -224,6 +227,22 @@ void AStealthCharacter::ApplyInputMapping()
 void AStealthCharacter::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bIsHiding)
+	{
+		HidingElapsed += DeltaSeconds;
+		if (!CurrentHidingSpot.IsValid()) { ExitHidingSpot(); }
+		if (Controller)
+		{
+			FRotator View = Controller->GetControlRotation();
+			if (HidingElapsed < .45f) { View = FMath::RInterpTo(View, HidingView, DeltaSeconds, 10.f); }
+			else
+			{
+				View.Yaw = HidingView.Yaw + FMath::Clamp(FMath::FindDeltaAngleDegrees(HidingView.Yaw, View.Yaw), -32.f, 32.f);
+				View.Pitch = FMath::ClampAngle(View.Pitch, -24.f, 24.f);
+			}
+			Controller->SetControlRotation(View);
+		}
+	}
 	if (CurrentHealth <= 0.0f)
 	{
 		UpdateDeathPose(DeltaSeconds);
@@ -458,35 +477,73 @@ AActor* AStealthCharacter::FindInteractionTarget() const
 
 void AStealthCharacter::EnterHidingSpot(AActor* HidingSpot)
 {
-	if (!HidingSpot || bIsHiding || !CanPerformMissionAction()) { return; }
-	FVector BoundsOrigin;
-	FVector BoundsExtent;
-	HidingSpot->GetActorBounds(true, BoundsOrigin, BoundsExtent);
-	FVector ToPlayer = (GetActorLocation() - BoundsOrigin).GetSafeNormal2D();
-	if (ToPlayer.IsNearlyZero()) { ToPlayer = -HidingSpot->GetActorForwardVector().GetSafeNormal2D(); }
-	const float FrontOffset = FMath::Abs(ToPlayer.X) * BoundsExtent.X
-		+ FMath::Abs(ToPlayer.Y) * BoundsExtent.Y + GetCapsuleComponent()->GetScaledCapsuleRadius() + 8.0f;
-	SetActorLocation(FVector(BoundsOrigin.X + ToPlayer.X * FrontOffset,
-		BoundsOrigin.Y + ToPlayer.Y * FrontOffset, GetActorLocation().Z), false, nullptr, ETeleportType::TeleportPhysics);
+	if (!IsHidingSpot(HidingSpot) || bIsHiding || !CanPerformMissionAction()) { return; }
+	FVector Origin, Extent;
+	HidingSpot->GetActorBounds(true, Origin, Extent);
+	if (FVector::Dist(GetActorLocation(), Origin) > Extent.Size() + InteractionDistance) { return; }
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(HidingEntry), true, this);
+	FHitResult Hit;
+	if (!GetWorld()->LineTraceSingleByChannel(Hit, FollowCamera->GetComponentLocation(), Origin, ECC_Visibility, Query)
+		|| Hit.GetActor() != HidingSpot) { return; }
+	for (TActorIterator<AStealthAIController> It(GetWorld()); It; ++It) { It->ObserveHidingEntry(HidingSpot); }
 	ReleaseHeldActions();
 	CancelReload();
 	CancelHealing();
 	GetCharacterMovement()->StopMovementImmediately();
 	GetCharacterMovement()->DisableMovement();
-	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	// Keep the capsule on the accessible side. Never teleport into the mesh.
 	FirstPersonArms->SetHiddenInGame(true, true);
 	bIsHiding = true;
+	HidingElapsed = 0.f;
+	bHidingExposed = false;
 	CurrentHidingSpot = HidingSpot;
+	HidingView = (GetActorLocation() - Origin).GetSafeNormal2D().Rotation();
+	SetHidingAudio(true);
 }
 
-void AStealthCharacter::ExitHidingSpot()
+bool AStealthCharacter::ExitHidingSpot()
 {
-	if (!bIsHiding) { return; }
+	if (!bIsHiding) { return true; }
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(HidingExit), false, this);
+	if (GetWorld()->OverlapBlockingTestByChannel(GetActorLocation(), GetActorQuat(), ECC_Pawn,
+		FCollisionShape::MakeCapsule(GetCapsuleComponent()->GetScaledCapsuleRadius(),
+			GetCapsuleComponent()->GetScaledCapsuleHalfHeight()), Query)) { return false; }
 	bIsHiding = false;
 	CurrentHidingSpot.Reset();
 	GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 	GetCharacterMovement()->SetMovementMode(MOVE_Walking);
 	FirstPersonArms->SetHiddenInGame(false, true);
+	SetHidingAudio(false);
+	return true;
+}
+
+void AStealthCharacter::SetHidingAudio(bool bEnabled)
+{
+	if (!IsLocallyControlled()) { return; }
+	if (bEnabled && !HidingMix)
+	{
+		HidingMix = NewObject<USoundMix>(this);
+		FSoundClassAdjuster Adjuster;
+		Adjuster.SoundClassObject = LoadObject<USoundClass>(nullptr, TEXT("/Engine/EngineSounds/Master.Master"));
+		Adjuster.VolumeAdjuster = .60f;
+		Adjuster.LowPassFilterFrequency = 2400.f;
+		Adjuster.bApplyToChildren = true;
+		HidingMix->SoundClassEffects.Add(Adjuster);
+		HidingMix->FadeInTime = .3f;
+		HidingMix->FadeOutTime = .2f;
+		UGameplayStatics::PushSoundMixModifier(this, HidingMix);
+	}
+	else if (!bEnabled && HidingMix)
+	{
+		UGameplayStatics::PopSoundMixModifier(this, HidingMix);
+		HidingMix = nullptr;
+	}
+}
+
+void AStealthCharacter::EndPlay(const EEndPlayReason::Type Reason)
+{
+	SetHidingAudio(false);
+	Super::EndPlay(Reason);
 }
 
 void AStealthCharacter::ThrowNoiseMaker()
@@ -610,7 +667,8 @@ void AStealthCharacter::StopAim()
 float AStealthCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent,
 	AController* EventInstigator, AActor* DamageCauser)
 {
-	if (!CanPerformMissionAction() || !FMath::IsFinite(DamageAmount) || DamageAmount <= 0.0f)
+	if ((!CanPerformMissionAction() && !(bIsHiding && bHidingExposed && CurrentHealth > 0.f))
+		|| !FMath::IsFinite(DamageAmount) || DamageAmount <= 0.0f)
 	{
 		return 0.0f;
 	}
@@ -741,7 +799,8 @@ void AStealthCharacter::UpdateFirstPersonPose(float DeltaSeconds)
 	if (bIsAiming) { RebuildAimArmsTransform(); }
 	AimAlpha = FMath::FInterpTo(AimAlpha, bIsAiming ? 1.0f : 0.0f, DeltaSeconds, AimInterpSpeed);
 	CrouchAlpha = FMath::FInterpTo(CrouchAlpha, bIsCrouched ? 1.0f : 0.0f, DeltaSeconds, 9.0f);
-	FollowCamera->SetFieldOfView(FMath::Lerp(HipFieldOfView, AimFieldOfView, AimAlpha));
+	FollowCamera->SetFieldOfView(bIsHiding ? FMath::FInterpTo(FollowCamera->FieldOfView, 58.f, DeltaSeconds, 8.f)
+		: FMath::Lerp(HipFieldOfView, AimFieldOfView, AimAlpha));
 	FTransform Target;
 	Target.Blend(FTransform(FQuat::Identity, HipArmsLocation), AimArmsTransform, AimAlpha);
 	FVector Offset(0, -CrouchAlpha, -2.0f * CrouchAlpha);

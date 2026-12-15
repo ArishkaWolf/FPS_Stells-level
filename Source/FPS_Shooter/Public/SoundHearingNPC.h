@@ -13,6 +13,22 @@ class UTextRenderComponent;
 class UAnimSequence;
 class USoundRayEmitterComponent;
 
+UENUM(BlueprintType)
+enum class EGuardLine : uint8
+{
+	Suspicion, Noise, Body, Lost, Clear
+};
+
+USTRUCT(BlueprintType)
+struct FGuardDialogue
+{
+	GENERATED_BODY()
+	UPROPERTY(EditAnywhere, Category="Dialogue")
+	FText Subtitle;
+	UPROPERTY(EditAnywhere, Category="Dialogue")
+	TObjectPtr<USoundBase> Audio;
+};
+
 UCLASS()
 class FPS_SHOOTER_API ASoundHearingNPC : public ACharacter
 {
@@ -26,6 +42,17 @@ public:
 	bool FireWeaponAt(AActor* TargetActor);
 	UFUNCTION(BlueprintPure, Category="Combat")
 	bool IsDead() const { return bDead; }
+	FGuid GetBodyId() const { return BodyId; }
+	bool Speak(EGuardLine Line);
+
+	UPROPERTY(EditAnywhere, Category="Dialogue")
+	TMap<EGuardLine, FGuardDialogue> Dialogue;
+
+	UPROPERTY(EditAnywhere, Category="Dialogue", meta=(ClampMin="1"))
+	float RepeatDelay = 12.f;
+
+	UPROPERTY(EditAnywhere, Category="Dialogue", meta=(ClampMin="100", Units="cm"))
+	float VoiceRange = 1400.f;
 	UFUNCTION(BlueprintPure, Category="Combat")
 	float GetHealth() const { return CurrentHealth; }
 	int32 GetShotsFired() const { return ShotsFired; }
@@ -35,6 +62,7 @@ public:
 	float GetHitAnimationAge() const { return HitAnimationAge; }
 	float GetDeathAnimationAge() const { return DeathAnimationAge; }
 	UAnimSequence* GetIdleAnimation() const { return IdleAnimation; }
+	UAnimSequence* GetInspectionAnimation() const { return InspectionAnimation; }
 	UAnimSequence* GetWalkAnimation() const { return WalkAnimation; }
 	UAnimSequence* GetRunAnimation() const { return RunAnimation; }
 	UAnimSequence* GetFireAnimation() const { return FireAnimation; }
@@ -96,6 +124,9 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category="Animation")
 	TObjectPtr<UAnimSequence> IdleAnimation;
+
+	UPROPERTY(EditDefaultsOnly, Category="Animation")
+	TObjectPtr<UAnimSequence> InspectionAnimation;
 	UPROPERTY(EditDefaultsOnly, Category="Animation")
 	TObjectPtr<UAnimSequence> WalkAnimation;
 	UPROPERTY(EditDefaultsOnly, Category="Animation")
@@ -113,6 +144,11 @@ private:
 
 	float CurrentHealth = 100.0f;
 	bool bDead = false;
+	FGuid BodyId;
+	TMap<EGuardLine, double> SpokenAt;
+	double NextLineTime = 0;
+	UPROPERTY()
+	TObjectPtr<class USoundAttenuation> VoiceAttenuation;
 	int32 ShotsFired = 0;
 	float FireAnimationAge = BIG_NUMBER;
 	float HitAnimationAge = BIG_NUMBER;

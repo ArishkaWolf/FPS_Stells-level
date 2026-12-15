@@ -1,5 +1,6 @@
 #include "StealthHUD.h"
 
+#include "Components/AudioComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "CanvasItem.h"
 #include "Engine/Canvas.h"
@@ -275,6 +276,28 @@ AStealthHUD::AStealthHUD()
 	LaboratoryFloorPlan = FloorPlan.Object;
 }
 
+void AStealthHUD::SetGuardVoice(UAudioComponent* Audio)
+{
+	GuardVoice = Audio;
+}
+
+bool AStealthHUD::ShowGuardSubtitle(const FText& Subtitle, float Duration, bool bUrgent)
+{
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (SubtitleUntil > Now && (!bUrgent || bUrgentSubtitle)) { return false; }
+	if (GuardVoice.IsValid()) { GuardVoice->FadeOut(.08f, 0.f); }
+	GuardVoice.Reset();
+	GuardSubtitle = Subtitle;
+	SubtitleUntil = Now + Duration;
+	bUrgentSubtitle = bUrgent;
+	return true;
+}
+
+FText AStealthHUD::GetGuardSubtitle() const
+{
+	return GetWorld()->GetTimeSeconds() < SubtitleUntil ? GuardSubtitle : FText::GetEmpty();
+}
+
 void AStealthHUD::DrawHUD()
 {
 	Super::DrawHUD();
@@ -339,12 +362,23 @@ void AStealthHUD::DrawHUD()
 		if (Level > 0.015f || Stage == EStealthMissionStage::Evade)
 		{
 			const FLinearColor ThreatColor = Stage == EStealthMissionStage::Evade ? Red : Amber;
-			UI.Center(TEXT("ОБНАРУЖЕНИЕ"), FVector2D(Center.X, 55), ThreatColor, 0.78f, Bold);
-			UI.Bar(FVector2D(Center.X - 53, 65), FVector2D(106, 3), Level, ThreatColor);
+			const FVector2D Meter(Center.X - 63, Objective.Y + PanelHeight + 6);
+			UI.Box(Backdrop, Meter, FVector2D(126, 28));
+			UI.Center(Stage == EStealthMissionStage::Evade ? TEXT("ПРЕСЛЕДОВАНИЕ") : TEXT("ОБНАРУЖЕНИЕ"),
+				Meter + FVector2D(63, 10), ThreatColor, 0.78f, Bold);
+			UI.Bar(Meter + FVector2D(10, 20), FVector2D(106, 4), Level, ThreatColor);
 		}
 	}
 
 	if (!Character) { return; }
+	if (Character->IsHiding())
+	{
+		const float W = UI.Size.X, H = UI.Size.Y;
+		UI.Box(FLinearColor(0,0,0,.96f), FVector2D::ZeroVector, FVector2D(W*.31f,H));
+		UI.Box(FLinearColor(0,0,0,.96f), FVector2D(W*.69f,0), FVector2D(W*.31f,H));
+		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,0), FVector2D(W*.38f,H*.27f));
+		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,H*.73f), FVector2D(W*.38f,H*.27f));
+	}
 
 	if (Controller && Controller->IsSensitivityPanelOpen())
 	{
@@ -385,6 +419,17 @@ void AStealthHUD::DrawHUD()
 	}
 
 	const float FootY = UI.Size.Y - Margin;
+	const FString Subtitle = GetGuardSubtitle().ToString();
+	if (!Subtitle.IsEmpty())
+	{
+		const FString Label = TEXT("ОХРАНА   •   ") + Subtitle;
+		const float Width = FMath::Min(float(UI.Size.X) - 48.f, float(UI.Measure(Label, .95f).X) + 32.f);
+		const float Scale = FMath::Min(.95f, float((Width - 24.f) / UI.Measure(Label, 1.f).X));
+		const FVector2D At(Center.X - Width * .5f, FootY - 103);
+		UI.Box(Panel, At, FVector2D(Width, 32));
+		UI.Box(bUrgentSubtitle ? Amber : Mint, At, FVector2D(3, 32));
+		UI.Center(Label, At + FVector2D(Width * .5f, 16), Ink, Scale);
+	}
 	const FVector2D Vitals(Margin, FootY - 26);
 	UI.Box(Backdrop, Vitals, FVector2D(128, 26));
 	const float Health = Character->GetHealthFraction();
@@ -490,6 +535,8 @@ void AStealthHUD::DrawTacticalMap(const AStealthGameMode& Mission, const AStealt
 	const FVector2D PlayerPin = ProjectMap(FVector2D(Character.GetActorLocation()));
 
 	TOptional<FVector> Destination;
+	const AStealthKeycard* Spare = nullptr;
+	const AActor* GuardOrDrop = nullptr;
 	for (TActorIterator<AStealthSupplyPickup> It(GetWorld()); It; ++It)
 	{
 		const FVector Position = It->GetActorLocation() +
@@ -524,12 +571,16 @@ void AStealthHUD::DrawTacticalMap(const AStealthGameMode& Mission, const AStealt
 		}
 		break;
 	case EStealthMissionStep::RecoverKeycard:
-		for (TActorIterator<AStealthKeycard> It(GetWorld()); It; ++It) { MarkObjective(**It, TEXT("Пропуск")); break; }
-		if (!Destination)
+		for (TActorIterator<AStealthKeycard> It(GetWorld()); It; ++It)
+		{
+			if (It->IsSpare()) { Spare = *It; }
+			else { GuardOrDrop = *It; }
+		}
+		if (!GuardOrDrop)
 		{
 			for (TActorIterator<ASoundHearingNPC> It(GetWorld()); It; ++It)
 			{
-				if (It->bCarriesKeycard && !It->IsDead()) { MarkObjective(**It, TEXT("Охранник архива")); break; }
+				if (It->bCarriesKeycard && !It->IsDead()) { GuardOrDrop = *It; break; }
 			}
 		}
 		break;
@@ -544,8 +595,6 @@ void AStealthHUD::DrawTacticalMap(const AStealthGameMode& Mission, const AStealt
 		UI.Box(Panel, Pin - FVector2D(5, 5), FVector2D(10, 10));
 	}
 
-	UI.Box(Panel, PlayerPin - FVector2D(6, 6), FVector2D(12, 12));
-	UI.Box(PlayerColor, PlayerPin - FVector2D(3, 3), FVector2D(6, 6));
 	const FVector2D Ruler = MapAt + FVector2D(MapSize.X - 15 - 2000 * Fit, MapSize.Y - 14);
 	UI.Line(Ruler, Ruler + FVector2D(2000 * Fit, 0), Ink, 1.5f);
 	UI.Center(TEXT("20 м"), Ruler + FVector2D(1000 * Fit, -9), Ink, 0.72f);
@@ -561,21 +610,60 @@ void AStealthHUD::DrawTacticalMap(const AStealthGameMode& Mission, const AStealt
 	UI.Box(Track, Legend + FVector2D(0, 116), FVector2D(194, 1));
 	UI.Text(TEXT("ТЕКУЩАЯ ЦЕЛЬ"), Legend + FVector2D(0, 135), Muted, 0.82f, Bold);
 	const FString Active = Mission.GetObjectiveText();
-	const float TaskScale = FMath::Min(.94f, 183.0f / FMath::Max(1.0f, UI.Measure(Active, 1.0f).X));
-	UI.Text(Active, Legend + FVector2D(0, 159), Mint, TaskScale);
-	if (Destination)
+	float Row = 159;
+	for (const FString& Line : UI.Wrap(Active, 190, .94f))
+	{
+		UI.Text(Line, Legend + FVector2D(0, Row), Mint, .94f);
+		Row += 18;
+	}
+	if (MissionStep == EStealthMissionStep::RecoverKeycard)
+	{
+		UI.Text(TEXT("ЛЮБОЙ ИЗ ВАРИАНТОВ"), Legend + FVector2D(0, Row + 6), Muted, .78f, Bold);
+		Row += 34;
+		const auto DrawOption = [&](const AActor* Target, const TCHAR* Letter, const TCHAR* Label)
+		{
+			if (!Target) { return; }
+			const FVector Position = Target->GetActorLocation();
+			FVector2D Pin = ProjectMap(FVector2D(Position));
+			// Keep the player visible when standing beside a pickup.
+			if (FMath::Abs(Pin.X - PlayerPin.X) < 16 && FMath::Abs(Pin.Y - PlayerPin.Y) < 16)
+			{
+				const FVector2D Anchor = Pin;
+				Pin.Y += Pin.Y <= PlayerPin.Y ? -18 : 18;
+				UI.Line(Anchor, Pin, Amber, 1.5f);
+			}
+			for (const FVector2D Center : {Pin, Legend + FVector2D(8, Row)})
+			{
+				UI.Box(Panel, Center - FVector2D(9, 9), FVector2D(18, 18));
+				UI.Box(Amber, Center - FVector2D(8, 8), FVector2D(16, 16));
+				UI.Center(Letter, Center, Panel, .84f, Bold);
+			}
+			UI.Text(Label, Legend + FVector2D(22, Row - 7), Ink, .85f);
+			UI.Right(FString::Printf(TEXT("%d м"), FMath::RoundToInt(FVector::Dist2D(
+				Character.GetActorLocation(), Position) / 100.0)), Legend + FVector2D(192, Row - 7), Muted, .85f);
+			Row += 24;
+		};
+		DrawOption(Spare, TEXT("А"), TEXT("Запасной · Охрана 06"));
+		DrawOption(GuardOrDrop, TEXT("Б"), Cast<AStealthKeycard>(GuardOrDrop)
+			? TEXT("Пропуск на полу") : TEXT("Охранник архива"));
+	}
+	else if (Destination)
 	{
 		UI.Text(FString::Printf(TEXT("%d м по прямой"), FMath::RoundToInt(
 			FVector::Dist2D(Character.GetActorLocation(), Destination.GetValue()) / 100.0)),
-			Legend + FVector2D(0, 181), Muted, 0.85f);
+			Legend + FVector2D(0, Row + 4), Muted, 0.85f);
+		Row += 24;
 	}
-	UI.Box(ExitColor, Legend + FVector2D(0, 218), FVector2D(12, 12));
-	UI.Box(Panel, Legend + FVector2D(2, 220), FVector2D(8, 8));
-	UI.Text(TEXT("Точка эвакуации"), Legend + FVector2D(19, 216), ExitColor, 0.9f);
+	UI.Box(Panel, PlayerPin - FVector2D(6, 6), FVector2D(12, 12));
+	UI.Box(PlayerColor, PlayerPin - FVector2D(3, 3), FVector2D(6, 6));
+	const FVector2D ExitRow = Legend + FVector2D(0, Row + 17);
+	UI.Box(ExitColor, ExitRow, FVector2D(12, 12));
+	UI.Box(Panel, ExitRow + FVector2D(2, 2), FVector2D(8, 8));
+	UI.Text(TEXT("Точка эвакуации"), ExitRow + FVector2D(19, -2), ExitColor, 0.9f);
 	const TCHAR* ExitStatus = !bCanExtract ? TEXT("Откроется после выполнения задач")
 		: bPursued ? TEXT("Оторвитесь от охраны") : TEXT("Доступна");
 	const float StatusScale = FMath::Min(.82f, 183.0f / FMath::Max(1.0f, UI.Measure(ExitStatus, 1.0f).X));
-	UI.Text(ExitStatus, Legend + FVector2D(0, 238), Muted, StatusScale);
+	UI.Text(ExitStatus, ExitRow + FVector2D(0, 20), Muted, StatusScale);
 	UI.Text(TEXT("Игра на паузе"), At + FVector2D(24, 432), Muted, 0.86f);
 }
 

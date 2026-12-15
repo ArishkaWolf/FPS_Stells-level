@@ -1,6 +1,7 @@
 #include "NPCHearingComponent.h"
 
 #include "DrawDebugHelpers.h"
+#include "StealthEquipment.h"
 
 TArray<TWeakObjectPtr<UNPCHearingComponent>> UNPCHearingComponent::RegisteredComponents;
 
@@ -75,6 +76,21 @@ void UNPCHearingComponent::HearSoundEvent(const FSoundRayEvent& Event)
 	FNPCHearingStimulus Sound;
 	Sound.Location = Event.HeardLocation;
 	Sound.Strength = FMath::Clamp(Event.Strength, 0.0f, 2.0f);
+	if ((Event.Type == ESoundEventType::Footstep || Event.Type == ESoundEventType::Landing)
+		&& Event.EmittedStrength < .9f && MaskingSensitivity > 0.f && GetOwner())
+	{
+		// All rays of an emission reach this listener synchronously. Sample the
+		// background only once and leave the original emission and old memories intact.
+		if (NoiseSampleId != Event.EventId)
+		{
+			NoiseSampleId = Event.EventId;
+			SampledNoise = AStealthEquipment::NoiseAt(*GetOwner());
+		}
+		const float Susceptibility = FMath::GetMappedRangeValueClamped(
+			FVector2f(.25f, .9f), FVector2f(1.f, 0.f), Event.EmittedStrength);
+		Sound.Strength -= SampledNoise * MaskingSensitivity * Susceptibility;
+		if (Sound.Strength <= 0.f) { return; }
+	}
 	Sound.Age = GetWorld() ? FMath::Max(0.0, GetWorld()->GetTimeSeconds() - Event.TimeSeconds) : 0.0f;
 	Sound.Event = Event;
 	Sound.Event.Strength = Sound.Strength;

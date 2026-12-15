@@ -2,6 +2,7 @@
 
 #include "Kismet/GameplayStatics.h"
 #include "Sound/SoundBase.h"
+#include "Sound/SoundAttenuation.h"
 #include "StealthGameMode.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -34,5 +35,9 @@ void USoundRayInteractionComponent::EmitAction(ESoundEventType Type, float Stren
 		Mission && Mission->GetMissionState() != EStealthMissionState::Playing) { return; }
 	const FVector Location = GetOwner()->GetActorTransform().TransformPosition(SoundOffset);
 	EmitSoundEventAtLocation(Type, Location, Strength, Distance, Initiator);
-	if (Audio && Strength > 0.0f) { UGameplayStatics::PlaySoundAtLocation(this, Audio, Location, FMath::Clamp(Strength, 0.0f, 1.0f)); }
+	if (Audio && Strength > 0.0f)
+	{
+		UGameplayStatics::PlaySoundAtLocation(this, Audio, Location, FRotator::ZeroRotator,
+			FMath::Clamp(Strength, 0.0f, 1.0f), 1.f, 0.f, ActionAttenuation);
+	}
 }

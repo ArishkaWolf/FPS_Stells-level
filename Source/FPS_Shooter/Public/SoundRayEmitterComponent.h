@@ -61,6 +61,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Footsteps")
 	TArray<TObjectPtr<USoundBase>> FootstepAlternates;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Footsteps|Surface")
+	FName MetalFloorTag = TEXT("Acoustic.Metal");
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Footsteps|Surface", meta=(ClampMin="0"))
+	float MetalStrengthMultiplier = 1.30f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Footsteps|Surface", meta=(ClampMin="0"))
+	float MetalPlaybackMultiplier = 1.12f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Footsteps|Surface")
+	TArray<TObjectPtr<USoundBase>> MetalFootsteps;
+
 	// Call from the owning actor's constructor to load the shared recordings.
 	void SetLaboratoryFootstepDefaults();
 

@@ -28,6 +28,7 @@
 #include "StealthKeycard.h"
 #include "StealthObjective.h"
 #include "StealthPatrolPoint.h"
+#include "StealthPlayerController.h"
 #include "Tests/AutomationCommon.h"
 
 namespace
@@ -35,7 +36,7 @@ namespace
 class FLaboratoryWalkthrough final : public IAutomationLatentCommand
 {
 public:
-	explicit FLaboratoryWalkthrough(FAutomationTestBase& InTest) : Test(InTest) {}
+	FLaboratoryWalkthrough(FAutomationTestBase& InTest, bool bInNoKills) : Test(InTest), bNoKills(bInNoKills) {}
 
 	bool Update() override
 	{
@@ -47,7 +48,7 @@ public:
 		UWorld* World = AutomationCommon::GetAnyGameWorld();
 		if (!World || World->WorldType != EWorldType::PIE || World->GetTimeSeconds() < ReadyAt ||
 			UNavigationSystemV1::IsNavigationBeingBuiltOrLocked(World)) { return false; }
-		APlayerController* PC = World->GetFirstPlayerController();
+		auto* PC = Cast<AStealthPlayerController>(World->GetFirstPlayerController());
 		auto* Player = PC ? Cast<AStealthCharacter>(PC->GetPawn()) : nullptr;
 		auto* Mission = World->GetAuthGameMode<AStealthGameMode>();
 		if (!Player || !Mission) { Test.AddError(TEXT("Missing the live mission or player")); return true; }
@@ -124,37 +125,76 @@ public:
 			Capture(*World, TEXT("Dispatcher-Upload"));
 			Test.TestEqual(TEXT("The upload computer can be targeted"), Player->GetInteractionPrompt().ToString(), FString(TEXT("Загрузить данные")));
 			Tap(*PC, EKeys::E);
-			Test.TestEqual(TEXT("Stage 3 asks for the guard's keycard"), Mission->GetMissionStep(), EStealthMissionStep::RecoverKeycard);
-			Carrier->SetActorLocation(FVector(4810, 1700, 98));
-			Carrier->TakeDamage(1000, FDamageEvent(), PC, Player);
-			for (TActorIterator<AStealthKeycard> It(World); It; ++It) { Keycard = *It; break; }
-			if (!Test.TestTrue(TEXT("The designated guard drops the keycard"), Keycard.IsValid())) { return true; }
-			Carrier->Destroy();
-			Test.TestTrue(TEXT("The keycard survives removal of the corpse"), Keycard.IsValid());
-			View(*PC, *Player, Keycard->GetActorLocation() + FVector(-112, 0, 88), Keycard->GetActorLocation());
+			Test.TestEqual(TEXT("Stage 3 accepts either card"), Mission->GetMissionStep(), EStealthMissionStep::RecoverKeycard);
+			Test.TestEqual(TEXT("Neutral keycard task"), Mission->GetObjectiveText(), FString(TEXT("Получите пропуск в аналитическую")));
+			if (!bNoKills)
+			{
+				Carrier->SetActorLocation(FVector(4810, 1700, 98));
+				Carrier->TakeDamage(1000, FDamageEvent(), PC, Player);
+				for (TActorIterator<AStealthKeycard> It(World); It; ++It)
+				{
+					if (It->IsSpare()) { continue; }
+					Test.TestFalse(TEXT("Only one guard drop"), Drop.IsValid());
+					Drop = *It;
+				}
+				Carrier->Destroy();
+				if (!Test.TestTrue(TEXT("Both options survive removal of the corpse"), Drop.IsValid() && Spare.IsValid())) { return true; }
+			}
+			Tap(*PC, EKeys::M);
+			Test.TestTrue(TEXT("Keycard map opens"), PC->IsMapOpen());
 			break;
 		case 13:
-			Capture(*World, TEXT("Guard-Keycard"));
-			Test.TestEqual(TEXT("The dropped card can be looted"), Player->GetInteractionPrompt().ToString(), FString(TEXT("Забрать пропуск охранника")));
+			Capture(*World, bNoKills ? TEXT("Map-Keycard-Guard") : TEXT("Map-Keycard-Drop"));
+			Tap(*PC, EKeys::M);
+			Test.TestFalse(TEXT("Map closes"), PC->IsMapOpen());
+			if (bNoKills)
+			{
+				View(*PC, *Player, FVector(1500, 1650, 98), FVector(1500, 1500, 119));
+				Tap(*PC, EKeys::E);
+				Test.TestTrue(TEXT("Security 06 opens without a pass"), SecurityDoor->IsOpen());
+			}
+			break;
+		case 14:
+			if (bNoKills)
+			{
+				const FVector Approach(1745, 844, 98);
+				CheckRoute(*World, TEXT("Dispatcher to spare via security door"), FVector(2275, 826, 5), Approach);
+				View(*PC, *Player, Approach, Spare->GetActorLocation() - Spare->GetActorUpVector() * 8);
+			}
+			else
+			{
+				View(*PC, *Player, Drop->GetActorLocation() + FVector(-112, 0, 88), Drop->GetActorLocation());
+			}
+			Tap(*PC, EKeys::M);
+			break;
+		case 15:
+			Capture(*World, bNoKills ? TEXT("Map-Near-Spare") : TEXT("Map-Near-Drop"));
+			Tap(*PC, EKeys::M);
+			break;
+		case 16:
+			Capture(*World, bNoKills ? TEXT("Security-Spare") : TEXT("Guard-Keycard"));
+			Test.TestEqual(TEXT("Prompt identifies the source"), Player->GetInteractionPrompt().ToString(),
+				FString(bNoKills ? TEXT("Взять запасной пропуск в аналитическую") : TEXT("Забрать пропуск охранника")));
 			Tap(*PC, EKeys::E);
-			Test.TestTrue(TEXT("Looting grants the keycard"), Mission->HasKeycard());
-			Test.TestFalse(TEXT("The card is consumed once"), Keycard.IsValid());
+			Test.TestTrue(TEXT("E grants access"), Mission->HasKeycard());
+			Test.TestFalse(TEXT("Both pickups disappear"), Spare.IsValid() || Drop.IsValid());
+			Test.TestFalse(TEXT("No duplicate access"), Mission->CollectKeycard(Player));
 			Test.TestEqual(TEXT("Stage 4 requires archive verification"), Mission->GetMissionStep(), EStealthMissionStep::VerifyArchive);
 			View(*PC, *Player, FVector(5050, 1698, 98), FVector(5194, 1698, 117));
 			break;
-		case 14:
+		case 17:
 			Test.TestTrue(TEXT("The access warning disappears after pickup"), Player->GetAccessWarning().IsEmpty());
 			CheckDoorSwing(*KeycardDoor, *Player);
 			Test.TestEqual(TEXT("The door offers to use the keycard"), Player->GetInteractionPrompt().ToString(), FString(TEXT("Открыть дверь пропуском")));
 			Tap(*PC, EKeys::E);
 			Test.TestTrue(TEXT("E opens the door with the keycard"), KeycardDoor->IsOpen());
 			break;
-		case 15:
+		case 18:
 			Test.TestFalse(TEXT("The opened door clears the entrance"), AnalysisDoorBlocks(*World));
 			CheckRoute(*World, TEXT("Opened analysis door connects to the archive"), FVector(5020, 1698, 5), FVector(5850, 1650, 5));
 			View(*PC, *Player, FVector(5820, 1640, 98), VerifyTerminal->GetActorLocation());
 			break;
-		case 16:
+		case 19:
 			Capture(*World, TEXT("Archive-Verification"));
 			Test.TestEqual(TEXT("The analysis computer can be targeted"), Player->GetInteractionPrompt().ToString(),
 				FString(TEXT("Сверить данные с резервным архивом")));
@@ -164,10 +204,20 @@ public:
 			Player->UpdateOverlaps();
 			Exit->Tick(.1f);
 			Test.TestEqual(TEXT("Extraction ends the actual mission"), Mission->GetMissionState(), EStealthMissionState::Won);
+			if (bNoKills)
+			{
+				int32 Survivors = 0;
+				for (TActorIterator<ASoundHearingNPC> It(World); It; ++It)
+				{
+					if (It->ActorHasTag(TEXT("Mission.InitialGuard")) && !It->IsDead()) { ++Survivors; }
+				}
+				Test.TestEqual(TEXT("All five original guards survive extraction"), Survivors, 5);
+			}
 			if (FSceneViewport* VP = Viewport(*World)) { VP->SetFixedViewportSize(0, 0); }
 			return true;
 		}
-		ReadyAt = World->GetTimeSeconds() + (Stage == 9 || Stage == 15 ? 1.5f : .75f);
+		ReadyAt = World->GetTimeSeconds();
+		if (!PC->IsMapOpen()) { ReadyAt += (Stage == 9 || Stage == 14 || Stage == 18) ? 1.5f : .75f; }
 		return false;
 	}
 
@@ -179,9 +229,16 @@ private:
 		for (TActorIterator<AStealthDoor> It(&World); It; ++It)
 		{
 			if (FMath::IsNearlyEqual(It->GetActorLocation().Y, 1900.0)) { ServerDoor = *It; }
+			if (FMath::IsNearlyEqual(It->GetActorLocation().Y, 1500.0)) { SecurityDoor = *It; }
 			if (It->bRequiresKeycard) { KeycardDoor = *It; }
 			else { CheckDoorSwing(**It, Player); }
 		}
+		for (TActorIterator<AStealthKeycard> It(&World); It; ++It)
+		{
+			Test.TestTrue(TEXT("Only the spare is present at startup"), !Spare.IsValid() && It->IsSpare());
+			Spare = *It;
+		}
+		if (!Test.TestTrue(TEXT("Security room and spare exist"), SecurityDoor.IsValid() && Spare.IsValid())) { return false; }
 		for (TActorIterator<AStealthOperationsTerminal> It(&World); It; ++It)
 		{
 			(It->bVerifiesArchive ? VerifyTerminal : UploadTerminal) = *It;
@@ -397,12 +454,13 @@ private:
 	}
 
 	FAutomationTestBase& Test;
-	TWeakObjectPtr<AStealthDoor> ServerDoor;
+	const bool bNoKills;
+	TWeakObjectPtr<AStealthDoor> ServerDoor, SecurityDoor;
 	TWeakObjectPtr<AStealthDoor> KeycardDoor;
 	TWeakObjectPtr<AStealthObjective> Objective;
 	TWeakObjectPtr<AStealthOperationsTerminal> UploadTerminal, VerifyTerminal;
 	TWeakObjectPtr<ASoundHearingNPC> Carrier;
-	TWeakObjectPtr<AStealthKeycard> Keycard;
+	TWeakObjectPtr<AStealthKeycard> Spare, Drop;
 	TWeakObjectPtr<AStealthExitZone> Exit;
 	double Started = FPlatformTime::Seconds();
 	float ReadyAt = 2.0f;
@@ -416,7 +474,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLaboratoryWalkthroughTest, "FPS_Shooter.Missio
 bool FLaboratoryWalkthroughTest::RunTest(const FString& Parameters)
 {
 	if (!AutomationOpenMap(TEXT("/Game/Laboratory/Maps/ResearchFacility"), true)) { return false; }
-	ADD_LATENT_AUTOMATION_COMMAND(FLaboratoryWalkthrough(*this));
+	ADD_LATENT_AUTOMATION_COMMAND(FLaboratoryWalkthrough(*this, false));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FLaboratoryNoKillsTest, "FPS_Shooter.Mission.LaboratoryNoKills",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FLaboratoryNoKillsTest::RunTest(const FString& Parameters)
+{
+	if (!AutomationOpenMap(TEXT("/Game/Laboratory/Maps/ResearchFacility"), true)) { return false; }
+	ADD_LATENT_AUTOMATION_COMMAND(FLaboratoryWalkthrough(*this, true));
 	return true;
 }
 

@@ -1,5 +1,6 @@
 #include "StealthAIController.h"
 
+#include "Components/CapsuleComponent.h"
 #include "EngineUtils.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
@@ -13,6 +14,12 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogStealthAI, Log, All);
 
+namespace
+{
+	// Lower body, chest and head, relative to the current capsule center and half-height.
+	constexpr float SightSampleHeights[] = { -0.5f, 0.22f, 0.75f };
+}
+
 AStealthAIController::AStealthAIController()
 {
 	PrimaryActorTick.bCanEverTick = true;
@@ -24,7 +31,12 @@ void AStealthAIController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
 	ControlledNPC = Cast<ASoundHearingNPC>(InPawn);
+	CheckedBodies.Reset();
+	RecentReports.Reset();
+	LastReceivedReport = {};
+	TimeToBodyScan = 0.f;
 	bStoppedForDeath = false;
+	bPlayerVisible = false;
 	SetActorTickEnabled(true);
 	PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0);
 	GatherPatrolPoints();
@@ -52,7 +64,9 @@ void AStealthAIController::Tick(float DeltaSeconds)
 	TimeUntilNextShot = FMath::Max(0.0f, TimeUntilNextShot - DeltaSeconds);
 	TimeUntilMoveRefresh -= DeltaSeconds;
 	UpdateSight(DeltaSeconds);
+	if (UpdateHidingInspection(DeltaSeconds)) { return; }
 	UpdateHearing(DeltaSeconds);
+	ScanForBodies(DeltaSeconds);
 	UpdateState(DeltaSeconds);
 }
 
@@ -85,38 +99,67 @@ void AStealthAIController::GatherPatrolPoints()
 
 void AStealthAIController::UpdateSight(float DeltaSeconds)
 {
-	FVector SeenLocation;
-	const int32 VisibleSamples = GetVisiblePlayerSamples(SeenLocation);
-	bPlayerVisible = VisibleSamples > 0;
-	if (bPlayerVisible)
+	if (const auto* Player = Cast<AStealthCharacter>(PlayerPawn.Get());
+		Player && Player->IsHiding() && HidingTarget.IsValid() && Player->GetHidingSpot() == HidingTarget.Get())
 	{
-		LastKnownPlayerLocation = SeenLocation;
-		TimeSincePlayerSeen = 0.0f;
-		DetectionLevel = VisibleSamples >= 2 ? 1.0f :
-			FMath::Clamp(DetectionLevel + DetectionRate * DeltaSeconds / 3.0f, SuspiciousDetectionThreshold, 1.0f);
-		if (DetectionLevel >= 1.0f && AIState != EStealthAIState::Chase)
-		{
-			SetAIState(EStealthAIState::Chase, SeenLocation);
-		}
-		else if (AIState != EStealthAIState::Chase && AIState != EStealthAIState::Suspicious)
-		{
-			bHasSoundFocus = false;
-			SetAIState(EStealthAIState::Suspicious, SeenLocation);
-		}
-		if (AIState == EStealthAIState::Suspicious)
-		{
-			SearchOrigin = SeenLocation;
-			SetFocalPoint(SeenLocation);
-		}
+		bPlayerVisible = false;
+		TimeSincePlayerSeen += DeltaSeconds;
+		return;
 	}
-	else
+	const FPlayerSight Sight = GetVisiblePlayerSamples();
+	bPlayerVisible = Sight.VisibleSamples > 0;
+	if (const auto* Player = Cast<AStealthCharacter>(PlayerPawn.Get());
+		bPlayerVisible && Player && Player->IsEnteringHidingSpot())
+	{
+		ObserveHidingEntry(Player->GetHidingSpot());
+		return;
+	}
+	if (!bPlayerVisible)
 	{
 		TimeSincePlayerSeen += DeltaSeconds;
-		if (AIState != EStealthAIState::Chase)
+		// Pursuit has its own lost-sight timer, independent of the visual meter.
+		DetectionLevel = FMath::Max(0.0f, DetectionLevel - DetectionDecayRate * DeltaSeconds);
+		return;
+	}
+
+	LastKnownPlayerLocation = Sight.Location;
+	LastSeenAt = GetWorld()->GetTimeSeconds();
+	TimeSincePlayerSeen = 0.0f;
+	DetectionLevel = FMath::Clamp(DetectionLevel + GetSightDetectionRate(Sight) * DeltaSeconds, 0.0f, 1.0f);
+	if (AIState == EStealthAIState::Chase) { return; }
+	if (DetectionLevel >= 1.0f)
+	{
+		SetAIState(EStealthAIState::Chase, Sight.Location);
+	}
+	else if (DetectionLevel >= SuspiciousDetectionThreshold)
+	{
+		bHasSoundFocus = false;
+		if (AIState != EStealthAIState::Suspicious || bSupporting)
 		{
-			DetectionLevel = FMath::Max(0.0f, DetectionLevel - DetectionDecayRate * DeltaSeconds);
+			ControlledNPC->Speak(EGuardLine::Suspicion);
+			SetAIState(EStealthAIState::Suspicious, Sight.Location);
+		}
+		else
+		{
+			SearchOrigin = Sight.Location;
+			SetFocalPoint(Sight.Location);
 		}
 	}
+}
+
+float AStealthAIController::GetSightDetectionRate(const FPlayerSight& Sight) const
+{
+	const float Range = FMath::SmoothStep(0.0f, SightRadius, Sight.Distance);
+	const float Close = CloseSightDistance > 0.0f
+		? FMath::Lerp(CloseSightMultiplier, 1.0f, FMath::SmoothStep(0.0f, CloseSightDistance, Sight.Distance)) : 1.0f;
+	const float Angle = FMath::Lerp(PeripheralSightMultiplier, 1.0f, Sight.CenterWeight);
+	const float Exposure = FMath::Lerp(SingleSampleMultiplier, 1.0f,
+		float(Sight.VisibleSamples - 1) / (UE_ARRAY_COUNT(SightSampleHeights) - 1));
+	const float Speed = FMath::Clamp(float(PlayerPawn->GetVelocity().Size2D()) / FMath::Max(FullVisibilitySpeed, 1.0f), 0.0f, 1.0f);
+	const ACharacter* PlayerCharacter = Cast<ACharacter>(PlayerPawn.Get());
+	const float Posture = PlayerCharacter && PlayerCharacter->bIsCrouched ? CrouchedSightMultiplier : 1.0f;
+	return DetectionRate * FMath::Lerp(1.0f, FarSightMultiplier, Range) * Close * Angle * Exposure
+		* FMath::Lerp(1.0f, MovingSightMultiplier, Speed) * Posture;
 }
 
 void AStealthAIController::UpdateHearing(float DeltaSeconds)
@@ -128,6 +171,7 @@ void AStealthAIController::UpdateHearing(float DeltaSeconds)
 	if (!Hearing->GetBestSound(Sound, LastProcessedHearingEventId, 4.0f)) { return; }
 	// Consume each selected observation once: old evidence cannot restart a completed search.
 	LastProcessedHearingEventId = Sound.Id;
+	if (Sound.Event.EventId.IsValid() && RecentReports.Contains(Sound.Event.EventId)) { return; }
 	const AActor* Source = Sound.Event.EventId.IsValid() ? Sound.Event.SourceOwner.Get() : PlayerPawn.Get();
 	if (Source && Source->IsA<ASoundHearingNPC>()) { return; }
 	if (const AStealthGameMode* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>();
@@ -140,6 +184,7 @@ void AStealthAIController::UpdateHearing(float DeltaSeconds)
 		bHasSoundFocus = true;
 		SoundFocus = Sound;
 		SetAIState(EStealthAIState::Investigate, Sound.Location);
+		ReportNoise(Sound);
 		return;
 	}
 	if (AIState == EStealthAIState::Chase) { return; }
@@ -159,6 +204,8 @@ void AStealthAIController::UpdateHearing(float DeltaSeconds)
 	const EStealthAIState Reaction = bSearchingForPlayer ? EStealthAIState::Search
 		: Priority >= InvestigateSoundThreshold ? EStealthAIState::Investigate : EStealthAIState::Suspicious;
 	SetAIState(Reaction, Sound.Location);
+	if (Reaction == EStealthAIState::Suspicious) { ControlledNPC->Speak(EGuardLine::Suspicion); }
+	if (Reaction == EStealthAIState::Investigate) { ReportNoise(Sound); }
 }
 
 void AStealthAIController::UpdateState(float DeltaSeconds)
@@ -166,25 +213,18 @@ void AStealthAIController::UpdateState(float DeltaSeconds)
 	switch (AIState)
 	{
 	case EStealthAIState::Patrol:
-		if (PatrolIndex == INDEX_NONE) { break; }
-		if (WaitTimeRemaining > 0.0f)
-		{
-			WaitTimeRemaining -= DeltaSeconds;
-			if (WaitTimeRemaining <= 0.0f) { AdvancePatrol(); }
-		}
-		else if (PatrolPoints.IsValidIndex(PatrolIndex) && PatrolPoints[PatrolIndex].IsValid()
-			&& HasReachedDestination(PatrolPoints[PatrolIndex]->GetActorLocation()))
-		{
-			StopMovement();
-			WaitTimeRemaining = PatrolPoints[PatrolIndex]->WaitTime;
-			if (WaitTimeRemaining <= 0.0f) { AdvancePatrol(); }
-		}
-		else if (GetMoveStatus() == EPathFollowingStatus::Idle) { MoveToCurrentPatrolPoint(); }
+		UpdatePatrol(DeltaSeconds);
 		break;
 	case EStealthAIState::Suspicious:
+		if (bSupporting)
+		{
+			if (StateTime >= SupportDuration) { SetAIState(EStealthAIState::Patrol); }
+			break;
+		}
 		if (StateTime >= SuspiciousDuration && !bPlayerVisible)
 		{
 			SetAIState(EStealthAIState::Investigate, SearchOrigin);
+			if (bHasSoundFocus) { ReportNoise(SoundFocus); }
 		}
 		break;
 	case EStealthAIState::Investigate:
@@ -204,8 +244,10 @@ void AStealthAIController::UpdateState(float DeltaSeconds)
 	case EStealthAIState::Chase:
 		if (TimeSincePlayerSeen > LoseSightDelay || !PlayerPawn.IsValid())
 		{
-			DetectionLevel = 0.6f;
 			SetAIState(EStealthAIState::Search, LastKnownPlayerLocation);
+			ControlledNPC->Speak(EGuardLine::Lost);
+			ShareReport({FGuid::NewGuid(), EGuardObservation::LostContact, ESoundEventType::Interaction,
+				LastKnownPlayerLocation, LastSeenAt, .75f});
 			break;
 		}
 		if (bPlayerVisible && FVector::Dist(ControlledNPC->GetActorLocation(), LastKnownPlayerLocation) <= FireRange)
@@ -244,16 +286,24 @@ void AStealthAIController::UpdateState(float DeltaSeconds)
 
 void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& FocusLocation)
 {
+	EndPatrolStop();
 	const EStealthAIState PreviousState = AIState;
+	bSupporting = false;
+	if (NewState == EStealthAIState::Patrol || NewState == EStealthAIState::Chase) { bInvestigatingBody = false; }
 	CancelBurst();
 	if (NewState == EStealthAIState::Chase)
 	{
+		HidingTarget.Reset();
+		HidingCheckTime = -1.f;
 		bSearchingForPlayer = true;
 		bHasSoundFocus = false;
 		TimeUntilNextShot = FireInterval;
 	}
 	else if (NewState == EStealthAIState::Patrol)
 	{
+		HidingTarget.Reset();
+		CheckedHidingSpots.Reset();
+		HidingCheckTime = -1.f;
 		bSearchingForPlayer = false;
 		bHasSoundFocus = false;
 		DetectionLevel = 0.0f;
@@ -266,7 +316,7 @@ void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& F
 	ClearFocus(EAIFocusPriority::Gameplay);
 	StateTime = 0.0f;
 	TimeUntilMoveRefresh = 0.0f;
-	WaitTimeRemaining = 0.0f;
+	PatrolStallTime = 0.0f;
 	bSearchLooking = false;
 	StopMovement();
 	SetTurningInPlace(false);
@@ -276,6 +326,10 @@ void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& F
 			*UEnum::GetValueAsString(PreviousState), *UEnum::GetValueAsString(NewState));
 	}
 	if (!ControlledNPC.IsValid()) { return; }
+	if (PreviousState == EStealthAIState::Search && NewState == EStealthAIState::Patrol)
+	{
+		ControlledNPC->Speak(EGuardLine::Clear);
+	}
 	switch (AIState)
 	{
 	case EStealthAIState::Patrol:
@@ -300,22 +354,117 @@ void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& F
 		break;
 	case EStealthAIState::Chase:
 		LastKnownPlayerLocation = FocusLocation;
+		LastSeenAt = GetWorld()->GetTimeSeconds();
 		ControlledNPC->GetCharacterMovement()->MaxWalkSpeed = ControlledNPC->ChaseSpeed;
 		MoveToLocation(LastKnownPlayerLocation, 65.0f, true, true, true, false, nullptr, false);
 		break;
 	}
 }
 
+void AStealthAIController::OnUnPossess()
+{
+	EndPatrolStop();
+	ControlledNPC.Reset();
+	Super::OnUnPossess();
+}
+
+const AStealthPatrolPoint* AStealthAIController::GetPatrolStop() const
+{
+	return bAtPatrolStop && PatrolPoints.IsValidIndex(PatrolIndex) ? PatrolPoints[PatrolIndex].Get() : nullptr;
+}
+
+bool AStealthAIController::IsInspectingEquipment() const
+{
+	if (IsCheckingHidingSpot()) { return true; }
+	const auto* Point = GetPatrolStop();
+	return Point && Point->StopBehavior == EPatrolStopBehavior::InspectEquipment && PatrolStopTime >= 0.0f;
+}
+
+void AStealthAIController::UpdatePatrol(float DeltaSeconds)
+{
+	if (!PatrolPoints.IsValidIndex(PatrolIndex)) { return; }
+	const AStealthPatrolPoint* Point = PatrolPoints[PatrolIndex].Get();
+	if (!Point) { AdvancePatrol(); return; }
+
+	const FVector Here = ControlledNPC->GetActorLocation();
+	if (!bAtPatrolStop)
+	{
+		if (!HasReachedDestination(Point->GetActorLocation(), 35.0f))
+		{
+			// Allow a dynamic navmesh rebuild, but don't retry a blocked leg forever.
+			if (FVector::DistSquared2D(Here, PatrolProgressLocation) > FMath::Square(25.0))
+			{
+				PatrolProgressLocation = Here;
+				PatrolStallTime = 0.0f;
+			}
+			PatrolStallTime += DeltaSeconds;
+			if (PatrolStallTime >= 6.0f)
+			{
+				UE_LOG(LogStealthAI, Warning, TEXT("Patrol %s blocked before point %d"), *Point->RouteName.ToString(), Point->Order);
+				StopMovement();
+				AdvancePatrol();
+			}
+			else if (GetMoveStatus() == EPathFollowingStatus::Idle && TimeUntilMoveRefresh <= 0.0f)
+			{
+				MoveToCurrentPatrolPoint();
+			}
+			return;
+		}
+
+		StopMovement();
+		if (Point->WaitTime <= 0.0f) { AdvancePatrol(); return; }
+		bAtPatrolStop = true;
+		PatrolStopTime = 0.0f;
+		auto* Movement = ControlledNPC->GetCharacterMovement();
+		SavedTurnRate = Movement->RotationRate.Yaw;
+		if (Point->StopBehavior != EPatrolStopBehavior::Wait)
+		{
+			SetTurningInPlace(true);
+			Movement->RotationRate.Yaw = FMath::Max(Point->TurnSpeed, 10.0f);
+			// Reserve time for the initial turn, independent of the requested observation time.
+			const float Angle = FMath::FindDeltaAngleDegrees(float(ControlledNPC->GetActorRotation().Yaw), Point->GetLookYaw(Here));
+			PatrolStopTime = -FMath::Abs(Angle) / Movement->RotationRate.Yaw;
+		}
+	}
+	else { PatrolStopTime += DeltaSeconds; }
+
+	if (PatrolStopTime >= Point->WaitTime) { AdvancePatrol(); return; }
+	if (Point->StopBehavior == EPatrolStopBehavior::Wait) { return; }
+	float Yaw = Point->GetLookYaw(Here);
+	if (Point->StopBehavior == EPatrolStopBehavior::ScanSector && PatrolStopTime > 0.0f)
+	{
+		// Center, right, left, center. Keep the angular velocity within the pawn's turn rate.
+		const float Amplitude = FMath::Min(Point->SectorHalfAngle, Point->TurnSpeed * Point->WaitTime / (2.0f * PI));
+		Yaw += Amplitude * FMath::Sin(2.0f * PI * PatrolStopTime / Point->WaitTime);
+	}
+	SetFocalPoint(Here + FRotator(0, Yaw, 0).Vector() * 500.0f);
+}
+
+void AStealthAIController::EndPatrolStop()
+{
+	if (!bAtPatrolStop) { return; }
+	bAtPatrolStop = false;
+	ClearFocus(EAIFocusPriority::Gameplay);
+	if (ControlledNPC.IsValid())
+	{
+		ControlledNPC->GetCharacterMovement()->RotationRate.Yaw = SavedTurnRate;
+		SetTurningInPlace(false);
+	}
+}
+
 void AStealthAIController::MoveToCurrentPatrolPoint()
 {
+	TimeUntilMoveRefresh = 0.4f;
 	if (PatrolPoints.IsValidIndex(PatrolIndex) && PatrolPoints[PatrolIndex].IsValid())
 	{
-		MoveToActor(PatrolPoints[PatrolIndex].Get(), 60.0f, true, true, true, nullptr, false);
+		MoveToLocation(PatrolPoints[PatrolIndex]->GetActorLocation(), 20.0f, false, true, true, false, nullptr, false);
 	}
 }
 
 void AStealthAIController::AdvancePatrol()
 {
+	EndPatrolStop();
+	PatrolStallTime = 0.0f;
 	if (PatrolPoints.IsEmpty()) { return; }
 	PatrolIndex = (PatrolIndex + 1) % PatrolPoints.Num();
 	MoveToCurrentPatrolPoint();
@@ -323,6 +472,32 @@ void AStealthAIController::AdvancePatrol()
 
 void AStealthAIController::BuildSearchPoints()
 {
+	// Candidate selection uses only the known search origin and visible furniture.
+	// It never asks the player which locker is occupied.
+	if (!HidingTarget.IsValid() && ControlledNPC.IsValid())
+	{
+		float BestDistance = FMath::Square(SearchRadius);
+		auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+		for (TActorIterator<AActor> It(GetWorld()); Nav && It; ++It)
+		{
+			if (!It->ActorHasTag(TEXT("Mission.HidingSpot")) || CheckedHidingSpots.Contains(*It)) { continue; }
+			FVector Center, Extent;
+			It->GetActorBounds(true, Center, Extent);
+			const float Distance = FVector::DistSquared2D(Center, SearchOrigin);
+			if (Distance > BestDistance) { continue; }
+			const FVector Eye = ControlledNPC->GetActorLocation() + FVector(0,0,70);
+			FHitResult Hit;
+			FCollisionQueryParams Query(SCENE_QUERY_STAT(SearchLocker), true, ControlledNPC.Get());
+			if (GetWorld()->LineTraceSingleByChannel(Hit, Eye, Center, ECC_Visibility, Query) && Hit.GetActor() != *It) { continue; }
+			const FVector Direction = (SearchOrigin - Center).GetSafeNormal2D();
+			FNavLocation Approach;
+			if (!Nav->ProjectPointToNavigation(Center + Direction * (Extent.Size2D()+90.f), Approach, FVector(100,100,250))) { continue; }
+			HidingTarget = *It;
+			HidingApproach = Approach.Location;
+			HidingTravelTime = 0.f;
+			BestDistance = Distance;
+		}
+	}
 	SearchPoints.Reset();
 	SearchPointIndex = 0;
 	SearchPointsVisited = 0;
@@ -414,12 +589,13 @@ void AStealthAIController::ReactToDamage(AActor* DamageSource)
 	if (!ControlledNPC.IsValid() || ControlledNPC->IsDead() || !IsValid(DamageSource)) { return; }
 	if (!PlayerPawn.IsValid()) { PlayerPawn = UGameplayStatics::GetPlayerPawn(this, 0); }
 	if (DamageSource != PlayerPawn.Get()) { return; }
-	FVector Seen;
-	if (GetVisiblePlayerSamples(Seen) > 0)
+	const FPlayerSight Sight = GetVisiblePlayerSamples();
+	bPlayerVisible = Sight.VisibleSamples > 0;
+	if (bPlayerVisible)
 	{
 		DetectionLevel = 1.0f;
 		TimeSincePlayerSeen = 0.0f;
-		SetAIState(EStealthAIState::Chase, Seen);
+		SetAIState(EStealthAIState::Chase, Sight.Location);
 	}
 	else
 	{
@@ -435,7 +611,11 @@ void AStealthAIController::InvestigateLocation(const FVector& Location)
 
 void AStealthAIController::StopForDeath()
 {
+	HidingTarget.Reset();
+	HidingCheckTime = -1.f;
+	EndPatrolStop();
 	bStoppedForDeath = true;
+	bPlayerVisible = false;
 	StopMovement();
 	ClearFocus(EAIFocusPriority::Gameplay);
 	CancelBurst();
@@ -444,31 +624,105 @@ void AStealthAIController::StopForDeath()
 	SetActorTickEnabled(false);
 }
 
-int32 AStealthAIController::GetVisiblePlayerSamples(FVector& OutPlayerLocation) const
+AStealthAIController::FPlayerSight AStealthAIController::GetVisiblePlayerSamples() const
 {
-	if (!ControlledNPC.IsValid() || ControlledNPC->IsDead() || !PlayerPawn.IsValid() || !GetWorld()) { return 0; }
-	if (const AStealthCharacter* Player = Cast<AStealthCharacter>(PlayerPawn.Get());
-		Player && (Player->GetHealth() <= 0.0f || Player->IsHiding())) { return 0; }
+	if (!ControlledNPC.IsValid() || ControlledNPC->IsDead() || !PlayerPawn.IsValid() || !GetWorld() || SightRadius <= 0.0f)
+	{
+		return {};
+	}
+	const AStealthCharacter* Player = Cast<AStealthCharacter>(PlayerPawn.Get());
+	if (Player && (Player->GetHealth() <= 0.0f || Player->IsConcealed())) { return {}; }
 	if (const AStealthGameMode* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>();
-		Mission && Mission->IsActorProtected(PlayerPawn.Get())) { return 0; }
+		Mission && Mission->IsActorProtected(PlayerPawn.Get())) { return {}; }
+
 	const FVector Eye = ControlledNPC->GetActorLocation() + FVector(0, 0, 70);
 	const FVector Target = PlayerPawn->GetActorLocation();
 	const FVector ToPlayer = Target - Eye;
-	if (ToPlayer.SizeSquared() > FMath::Square(SightRadius)) { return 0; }
+	const float Distance = ToPlayer.Size();
+	if (Distance > SightRadius) { return {}; }
 	const float Dot = FVector::DotProduct(ControlledNPC->GetActorForwardVector().GetSafeNormal2D(), ToPlayer.GetSafeNormal2D());
 	const float MinDot = FMath::Cos(FMath::DegreesToRadians(SightAngleDegrees * 0.5f));
-	if (Dot < MinDot) { return 0; }
+	if (Dot < MinDot) { return {}; }
+
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(StealthSight), true, ControlledNPC.Get());
-	const float HalfHeight = PlayerPawn->GetSimpleCollisionHalfHeight();
-	int32 VisibleSamples = 0;
-	for (const float Fraction : { 0.22f, 0.66f })
+	// Trace only the intervening geometry. An animated limb must not expose another sample.
+	Params.AddIgnoredActor(PlayerPawn.Get());
+	const float HalfHeight = Player ? Player->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()
+		: PlayerPawn->GetSimpleCollisionHalfHeight();
+	FPlayerSight Sight;
+	Sight.Location = Target;
+	Sight.Distance = Distance;
+	Sight.CenterWeight = FMath::GetRangePct(MinDot, 1.0f, FMath::Min(Dot, 1.0f));
+	for (const float Fraction : SightSampleHeights)
 	{
-		FHitResult Hit;
-		if (!GetWorld()->LineTraceSingleByChannel(Hit, Eye, Target + FVector(0, 0, HalfHeight * Fraction), ECC_Visibility, Params)
-			|| Hit.GetActor() == PlayerPawn.Get()) { ++VisibleSamples; }
+		const FVector Sample = Target + FVector(0, 0, HalfHeight * Fraction);
+		if (!GetWorld()->LineTraceTestByChannel(Eye, Sample, ECC_Visibility, Params)) { ++Sight.VisibleSamples; }
 	}
-	OutPlayerLocation = Target;
-	return VisibleSamples;
+	return Sight;
+}
+
+void AStealthAIController::ObserveHidingEntry(AActor* Spot)
+{
+	if (!Spot || GetVisiblePlayerSamples().VisibleSamples == 0) { return; }
+	// This is an observed action, independent of the most recent periodic sight tick.
+	SetAIState(EStealthAIState::Search, PlayerPawn->GetActorLocation());
+	HidingTarget = Spot;
+	HidingApproach = PlayerPawn->GetActorLocation();
+	HidingCheckTime = -1.f;
+	HidingTravelTime = 0.f;
+	MoveToLocation(HidingApproach, 130.f);
+}
+
+bool AStealthAIController::UpdateHidingInspection(float DeltaSeconds)
+{
+	if (!HidingTarget.IsValid() || (AIState != EStealthAIState::Search && AIState != EStealthAIState::Investigate)) { return false; }
+	HidingTravelTime += DeltaSeconds;
+	if (HidingTravelTime > SearchDuration)
+	{
+		CheckedHidingSpots.Add(HidingTarget);
+		HidingTarget.Reset();
+		HidingCheckTime = -1.f;
+		return false;
+	}
+	if (!HasReachedDestination(HidingApproach, 175.f))
+	{
+		if (TimeUntilMoveRefresh <= 0.f)
+		{
+			TimeUntilMoveRefresh = .5f;
+			MoveToLocation(HidingApproach, 130.f);
+		}
+		return true;
+	}
+	StopMovement();
+	SetTurningInPlace(true);
+	SetFocus(HidingTarget.Get());
+	FHitResult DoorHit;
+	FCollisionQueryParams DoorQuery(SCENE_QUERY_STAT(InspectLocker), true, ControlledNPC.Get());
+	DoorQuery.AddIgnoredActor(PlayerPawn.Get());
+	FVector Center, Extent;
+	HidingTarget->GetActorBounds(true, Center, Extent);
+	if (GetWorld()->LineTraceSingleByChannel(DoorHit, ControlledNPC->GetActorLocation()+FVector(0,0,70),
+		Center, ECC_Visibility, DoorQuery) && DoorHit.GetActor() != HidingTarget.Get()) { return true; }
+	HidingCheckTime = FMath::Max(0.f, HidingCheckTime) + DeltaSeconds;
+	if (HidingCheckTime < HidingInspectionDelay) { return true; }
+	auto* Player = Cast<AStealthCharacter>(PlayerPawn.Get());
+	if (Player && Player->IsHiding() && Player->GetHidingSpot() == HidingTarget.Get())
+	{
+		// Inspection opens concealment, never deals damage or ends the mission.
+		Player->RevealHidingSpot();
+		Player->ExitHidingSpot();
+		LastKnownPlayerLocation = Player->GetActorLocation();
+		DetectionLevel = 1.f;
+		SetAIState(EStealthAIState::Chase, LastKnownPlayerLocation);
+	}
+	else
+	{
+		CheckedHidingSpots.Add(HidingTarget);
+		HidingTarget.Reset();
+		HidingCheckTime = -1.f;
+		SetAIState(EStealthAIState::Search, SearchOrigin);
+	}
+	return true;
 }
 
 bool AStealthAIController::HasReachedDestination(const FVector& Destination, float AcceptanceRadius) const

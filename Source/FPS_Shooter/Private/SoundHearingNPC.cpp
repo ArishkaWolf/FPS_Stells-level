@@ -4,6 +4,7 @@
 #include "Animation/AnimationAsset.h"
 #include "Animation/AnimSequence.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/AudioComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/Font.h"
@@ -17,6 +18,7 @@
 #include "Sound/SoundBase.h"
 #include "StealthAIController.h"
 #include "StealthGameMode.h"
+#include "StealthHUD.h"
 #include "StealthKeycard.h"
 #include "StealthNPCAnimInstance.h"
 #include "SoundRayEmitterComponent.h"
@@ -49,6 +51,8 @@ ASoundHearingNPC::ASoundHearingNPC()
 	static ConstructorHelpers::FObjectFinder<UAnimSequence> HitClip(TEXT("/Game/AnimStarterPack/UE5/UE5_Hit_React_1"));
 	static ConstructorHelpers::FObjectFinder<UAnimSequence> DeathClip(TEXT("/Game/AnimStarterPack/UE5/UE5_Death_1"));
 	IdleAnimation = IdleClip.Object; WalkAnimation = WalkClip.Object; RunAnimation = RunClip.Object;
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> InspectionClip(TEXT("/Game/AnimStarterPack/UE5/UE5_Idle_Rifle_Hip_Break1"));
+	InspectionAnimation = InspectionClip.Object;
 	FireAnimation = FireClip.Object; HitAnimation = HitClip.Object; DeathAnimation = DeathClip.Object;
 
 	GetMesh()->SetRelativeLocation(FVector(0.0f, 0.0f, -90.0f));
@@ -89,6 +93,22 @@ ASoundHearingNPC::ASoundHearingNPC()
 	StepAttenuation->Attenuation.OcclusionVolumeAttenuation = 0.50f;
 	StepAttenuation->Attenuation.OcclusionLowPassFilterFrequency = 1400.0f;
 	SoundEmitter->FootstepAttenuation = StepAttenuation;
+	VoiceAttenuation = CreateDefaultSubobject<USoundAttenuation>(TEXT("VoiceAttenuation"));
+	VoiceAttenuation->Attenuation.AttenuationShapeExtents = FVector(260, 0, 0);
+	VoiceAttenuation->Attenuation.bEnableOcclusion = true;
+	VoiceAttenuation->Attenuation.OcclusionVolumeAttenuation = .45f;
+	VoiceAttenuation->Attenuation.OcclusionLowPassFilterFrequency = 1450.f;
+	auto AddLine = [this](EGuardLine Type, const FText& Text, const TCHAR* Path)
+	{
+		FGuardDialogue& Line = Dialogue.Add(Type);
+		Line.Subtitle = Text;
+		Line.Audio = ConstructorHelpers::FObjectFinder<USoundBase>(Path).Object;
+	};
+	AddLine(EGuardLine::Suspicion, NSLOCTEXT("Guards","Suspicion","Тихо… Кто здесь?"), TEXT("/Game/Audio/Stealth/Guard/Suspicion"));
+	AddLine(EGuardLine::Noise, NSLOCTEXT("Guards","Noise","Слышу шум. Проверю."), TEXT("/Game/Audio/Stealth/Guard/Noise"));
+	AddLine(EGuardLine::Body, NSLOCTEXT("Guards","Body","Нашёл тело! Обыщу сектор."), TEXT("/Game/Audio/Stealth/Guard/Body"));
+	AddLine(EGuardLine::Lost, NSLOCTEXT("Guards","Lost","Потерял его. Проверю рядом."), TEXT("/Game/Audio/Stealth/Guard/Lost"));
+	AddLine(EGuardLine::Clear, NSLOCTEXT("Guards","Clear","Здесь чисто. Возвращаюсь на маршрут."), TEXT("/Game/Audio/Stealth/Guard/Clear"));
 	SoundEmitter->RayCount = 8;
 	SoundEmitter->MaxReflections = 1;
 	SoundEmitter->RayPitchDegrees = 0.0f;
@@ -113,6 +133,7 @@ ASoundHearingNPC::ASoundHearingNPC()
 void ASoundHearingNPC::BeginPlay()
 {
 	Super::BeginPlay();
+	VoiceAttenuation->Attenuation.FalloffDistance = FMath::Max(1.f, VoiceRange - 260.f);
 	CurrentHealth = FMath::Max(1.0f, MaxHealth);
 	UnscaledFireDamage = FireDamage;
 	bHasCachedFireDamage = true;
@@ -129,6 +150,35 @@ void ASoundHearingNPC::BeginPlay()
 	const FVector Grip = WeaponMesh->GetSocketTransform(TEXT("Grip_Bone"), RTS_Component).GetLocation();
 	WeaponMesh->SetRelativeTransform(FTransform(Rotation, -Rotation.RotateVector(Grip)));
 	WeaponToHandTransform = WeaponMesh->GetRelativeTransform();
+}
+
+bool ASoundHearingNPC::Speak(EGuardLine Line)
+{
+	const FGuardDialogue* Cue = Dialogue.Find(Line);
+	if (bDead || !Cue || Cue->Subtitle.IsEmpty()) { return false; }
+	const double Now = GetWorld()->GetTimeSeconds();
+	const bool bUrgent = Line == EGuardLine::Body || Line == EGuardLine::Lost;
+	if (!bUrgent && Now < NextLineTime) { return false; }
+	if (const double* Last = SpokenAt.Find(Line); Last && Now - *Last < RepeatDelay) { return false; }
+	auto* PC = GetWorld()->GetFirstPlayerController();
+	const APawn* Listener = PC ? PC->GetPawn() : nullptr;
+	if (!Listener || GetDistanceTo(Listener) > VoiceRange) { return false; }
+	const float Duration = FMath::Clamp(Cue->Audio ? Cue->Audio->GetDuration() : 2.5f, 2.f, 5.f);
+	auto* HUD = Cast<AStealthHUD>(PC->GetHUD());
+	if (HUD && !HUD->ShowGuardSubtitle(Cue->Subtitle, Duration, bUrgent))
+	{
+		return false;
+	}
+	SpokenAt.Add(Line, Now);
+	NextLineTime = Now + Duration;
+	// Speech is presentation only. The AI receives a single local report, never a new sound ray.
+	if (Cue->Audio)
+	{
+		auto* Voice = UGameplayStatics::SpawnSoundAtLocation(this, Cue->Audio, GetActorLocation()+FVector(0,0,65),
+			FRotator::ZeroRotator, 1.f, 1.f, 0.f, VoiceAttenuation);
+		if (HUD) { HUD->SetGuardVoice(Voice); }
+	}
+	return true;
 }
 
 void ASoundHearingNPC::ApplyDifficultyDamageMultiplier(float Multiplier)
@@ -208,6 +258,7 @@ float ASoundHearingNPC::TakeDamage(float DamageAmount, FDamageEvent const& Damag
 void ASoundHearingNPC::Die()
 {
 	bDead = true;
+	BodyId = FGuid::NewGuid();
 	DeathAnimationAge = 0.0f;
 	GetCharacterMovement()->StopMovementImmediately();
 	GetCharacterMovement()->DisableMovement();
@@ -227,7 +278,8 @@ void ASoundHearingNPC::Die()
 	}
 	// Leave the final death pose visible; the corpse never blocks navigation or extraction.
 	SetActorEnableCollision(false);
-	if (bCarriesKeycard)
+	const AStealthGameMode* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>();
+	if (bCarriesKeycard && Mission && Mission->HasExtendedObjectives() && !Mission->HasKeycard())
 	{
 		const FVector Ground = GetActorLocation() - FVector(0, 0, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
 		FHitResult Floor;

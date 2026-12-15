@@ -34,6 +34,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Hearing")
 	float HearingRadius = 80.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Hearing|Masking", meta=(ClampMin="0"))
+	float MaskingSensitivity = 1.f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Debug")
 	bool bDrawDebug = false; // Legacy flag; visualization is controlled by SoundRays.Debug.
 
@@ -84,6 +87,8 @@ private:
 
 	// Bounded, coalesced memory prevents reflected rays from flooding the AI.
 	TArray<FNPCHearingStimulus> SoundMemory;
+	FGuid NoiseSampleId;
+	float SampledNoise = 0.f;
 	float GetMemoryDuration() const;
 	float GetMemoryDuration(const FNPCHearingStimulus& Sound) const;
 	void StoreSound(FNPCHearingStimulus Sound);

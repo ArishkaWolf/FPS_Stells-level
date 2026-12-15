@@ -8,6 +8,7 @@
 #include "StealthAIController.h"
 #include "StealthCharacter.h"
 #include "StealthHUD.h"
+#include "StealthKeycard.h"
 #include "StealthPlayerController.h"
 #include "TimerManager.h"
 #include "CoreGlobals.h"
@@ -60,7 +61,7 @@ void AStealthLaboratoryGameMode::StartPlay()
 	{
 		AActor* Actor = *It;
 		const FString Label = Actor->GetActorNameOrLabel();
-		if (Label.Contains(TEXT("StorageBox"), ESearchCase::IgnoreCase)
+		if (Label.Contains(TEXT("Cabinet"), ESearchCase::IgnoreCase)
 			|| Label.Contains(TEXT("Locker"), ESearchCase::IgnoreCase))
 		{
 			Actor->Tags.AddUnique(TEXT("Mission.HidingSpot"));
@@ -293,7 +294,7 @@ FString AStealthGameMode::GetObjectiveText() const
 	case EStealthMissionStep::UploadData:
 		return TEXT("Загрузите данные в диспетчерской");
 	case EStealthMissionStep::RecoverKeycard:
-		return TEXT("Заберите пропуск у охранника архива");
+		return TEXT("Получите пропуск в аналитическую");
 	case EStealthMissionStep::VerifyArchive:
 		return TEXT("Откройте запертую аналитическую и сверьте архив");
 	default:
@@ -358,6 +359,11 @@ bool AStealthGameMode::CollectKeycard(AActor* Collector)
 		return false;
 	}
 	bKeycardCollected = true;
+	// Both pickups grant the same access, including before the dispatcher upload.
+	for (TActorIterator<AStealthKeycard> It(GetWorld()); It; ++It)
+	{
+		It->Destroy();
+	}
 	return true;
 }
 

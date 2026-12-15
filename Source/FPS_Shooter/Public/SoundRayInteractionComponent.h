@@ -30,6 +30,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Sound Rays|Interaction")
 	TObjectPtr<USoundBase> InteractionAudio;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Sound Rays|Interaction")
+	TObjectPtr<USoundAttenuation> ActionAttenuation;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Sound Rays|Interaction")
 	TObjectPtr<USoundBase> DoorOpenAudio;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Sound Rays|Interaction")
 	TObjectPtr<USoundBase> DoorCloseAudio;

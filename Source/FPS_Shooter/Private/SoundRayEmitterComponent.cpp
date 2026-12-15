@@ -23,6 +23,10 @@ void USoundRayEmitterComponent::SetLaboratoryFootstepDefaults()
 	static ConstructorHelpers::FObjectFinder<USoundBase> StepFour(TEXT("/Game/Audio/Stealth/LaboratoryStep_04.LaboratoryStep_04"));
 	FootstepSound = Step.Object;
 	FootstepAlternates = {StepTwo.Object, StepThree.Object, StepFour.Object};
+	static ConstructorHelpers::FObjectFinder<USoundBase> Metal1(TEXT("/Game/Audio/Stealth/GratingStep1"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Metal2(TEXT("/Game/Audio/Stealth/GratingStep2"));
+	static ConstructorHelpers::FObjectFinder<USoundBase> Metal3(TEXT("/Game/Audio/Stealth/GratingStep3"));
+	MetalFootsteps = {Metal1.Object, Metal2.Object, Metal3.Object};
 }
 
 void USoundRayEmitterComponent::BeginPlay()
@@ -76,30 +80,43 @@ bool USoundRayEmitterComponent::ShouldAutoEmitFootstep() const
 
 void USoundRayEmitterComponent::EmitFootstepSound()
 {
+	// Reuse the character movement floor sweep, including the actual support
+	// under a crouched capsule. No second trace or per-frame surface polling.
+	const ACharacter* Character = Cast<ACharacter>(GetOwner());
+	const auto* Movement = Character ? Character->GetCharacterMovement() : nullptr;
+	const AActor* Floor = Movement && Movement->CurrentFloor.IsWalkableFloor()
+		? Movement->CurrentFloor.HitResult.GetActor() : nullptr;
+	const bool bMetal = Floor && Floor->ActorHasTag(MetalFloorTag);
 	if (bFootstepsEmitSoundRays)
 	{
-		EmitSoundEvent(ESoundEventType::Footstep);
+		EmitSoundEvent(ESoundEventType::Footstep, Volume * (bMetal ? FMath::Max(0.f, MetalStrengthMultiplier) : 1.f));
 	}
 	const APawn* Pawn = Cast<APawn>(GetOwner());
-	if (!Pawn || !FootstepSound || FootstepPlaybackVolume <= 0.0f) { return; }
+	const float Playback = FootstepPlaybackVolume * (bMetal ? MetalPlaybackMultiplier : 1.f);
+	if (!Pawn || Playback <= 0.f) { return; }
 
-	int32 Index = FMath::RandRange(0, FootstepAlternates.Num());
-	if (Index == LastFootstepIndex && !FootstepAlternates.IsEmpty())
+	const bool bUseMetalBank = bMetal && !MetalFootsteps.IsEmpty();
+	const int32 Count = bUseMetalBank ? MetalFootsteps.Num() : FootstepAlternates.Num() + 1;
+	int32 Index = FMath::RandRange(0, Count - 1);
+	if (Index == LastFootstepIndex && Count > 1)
 	{
-		Index = (Index + FMath::RandRange(1, FootstepAlternates.Num())) % (FootstepAlternates.Num() + 1);
+		Index = (Index + FMath::RandRange(1, Count - 1)) % Count;
 	}
 	LastFootstepIndex = Index;
-	USoundBase* Sound = Index > 0 && FootstepAlternates[Index - 1] ? FootstepAlternates[Index - 1].Get() : FootstepSound.Get();
+	USoundBase* Sound = bUseMetalBank ? MetalFootsteps[Index].Get()
+		: Index > 0 ? FootstepAlternates[Index - 1].Get() : FootstepSound.Get();
+	if (!Sound) { Sound = FootstepSound; }
+	if (!Sound) { return; }
 	const float Pitch = FMath::FRandRange(0.98f, 1.02f);
 	if (FootstepAttenuation)
 	{
 		const FVector Feet = Pawn->GetActorLocation() - FVector(0, 0, Pawn->GetSimpleCollisionHalfHeight() - 12.0f);
 		UGameplayStatics::PlaySoundAtLocation(this, Sound, Feet, FRotator::ZeroRotator,
-			FootstepPlaybackVolume, Pitch, 0, FootstepAttenuation, nullptr, Pawn);
+			Playback, Pitch, 0, FootstepAttenuation, nullptr, Pawn);
 	}
 	else if (Pawn->IsLocallyControlled())
 	{
-		UGameplayStatics::PlaySound2D(this, Sound, FootstepPlaybackVolume, Pitch);
+		UGameplayStatics::PlaySound2D(this, Sound, Playback, Pitch);
 	}
 }
 

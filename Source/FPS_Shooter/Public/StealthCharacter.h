@@ -61,6 +61,13 @@ public:
 	FText GetInteractionPrompt() const;
 	UFUNCTION(BlueprintPure, Category="Stealth")
 	bool IsHiding() const { return bIsHiding; }
+	bool IsConcealed() const { return bIsHiding && !bHidingExposed && HidingElapsed >= .45f; }
+	bool IsEnteringHidingSpot() const { return bIsHiding && !bHidingExposed && HidingElapsed < .45f; }
+	void RevealHidingSpot() { bHidingExposed = true; }
+	AActor* GetHidingSpot() const { return CurrentHidingSpot.Get(); }
+	void EnterHidingSpot(AActor* HidingSpot);
+	bool ExitHidingSpot();
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 	void StopMissionActions();
 	void ReleaseHeldActions();
 	bool CanPerformMissionAction() const;
@@ -326,6 +333,12 @@ private:
 	FVector DeathArmsStart;
 	bool bIsHiding = false;
 	TWeakObjectPtr<AActor> CurrentHidingSpot;
+	float HidingElapsed = 0.f;
+	bool bHidingExposed = false;
+	FRotator HidingView;
+	UPROPERTY(Transient)
+	TObjectPtr<class USoundMix> HidingMix;
+	void SetHidingAudio(bool bEnabled);
 
 	void CreateInputMapping();
 	void ApplyInputMapping();
@@ -335,8 +348,6 @@ private:
 	void StopSprint();
 	void ToggleCrouch();
 	void Interact();
-	void EnterHidingSpot(AActor* HidingSpot);
-	void ExitHidingSpot();
 	AActor* FindInteractionTarget() const;
 	void ThrowNoiseMaker();
 	void StartFire();

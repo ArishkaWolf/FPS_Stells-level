@@ -2,6 +2,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "Components/BoxComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/LineBatchComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -21,6 +22,7 @@
 #include "StealthAIController.h"
 #include "StealthCharacter.h"
 #include "StealthDoor.h"
+#include "StealthEquipment.h"
 #include "StealthGameMode.h"
 #include "StealthObjective.h"
 #include "StealthPlayerController.h"
@@ -111,6 +113,171 @@ namespace
 			return Event;
 		}
 	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHidingKnowledge, "FPS_Shooter.Hiding.WitnessAndInspection", SoundFlags)
+bool FHidingKnowledge::RunTest(const FString& Parameters)
+{
+	FSoundTestWorld S;
+	S.Player->SetActorLocation({800,0,200});
+	S.Guard->SetActorRotation(FRotator::ZeroRotator);
+	auto* Locker = S.Source({950,0,200});
+	Locker->Tags.Add(TEXT("Mission.HidingSpot"));
+	auto* Box = NewObject<UBoxComponent>(Locker);
+	Locker->AddInstanceComponent(Box);
+	Box->SetupAttachment(Locker->GetRootComponent());
+	Box->SetBoxExtent({35,60,130});
+	Box->SetCollisionProfileName(TEXT("BlockAll"));
+	Box->RegisterComponent();
+	auto* AI = CastChecked<AStealthAIController>(S.Guard->GetController());
+	AI->Tick(.01f);
+	const FVector Before = S.Player->GetActorLocation();
+	S.Player->EnterHidingSpot(Locker);
+	TestTrue(TEXT("Entry observed at the actual moment"), S.Player->IsHiding() && AI->GetRememberedHidingSpot() == Locker);
+	TestFalse(TEXT("Entry takes time"), S.Player->IsConcealed());
+	TestTrue(TEXT("No teleport on entry"), Before.Equals(S.Player->GetActorLocation()));
+	TestEqual(TEXT("Collision retained"), S.Player->GetCapsuleComponent()->GetCollisionEnabled(), ECollisionEnabled::QueryAndPhysics);
+	S.Player->Tick(.5f);
+	S.Guard->SetActorLocation({650,0,200});
+	AI->Tick(.1f);
+	TestTrue(TEXT("Readable inspection begins"), AI->IsCheckingHidingSpot() && S.Player->IsHiding());
+	for (int I=0; I<20 && S.Player->IsHiding(); ++I) { AI->Tick(.1f); }
+	TestFalse(TEXT("Inspection reveals player"), S.Player->IsHiding());
+	TestEqual(TEXT("Discovery begins pursuit"), AI->GetAIState(), EStealthAIState::Chase);
+	TestEqual(TEXT("No automatic defeat or inspection damage"), S.Player->GetHealth(), 100.f);
+	TestTrue(TEXT("Exit uses the same safe position"), Before.Equals(S.Player->GetActorLocation()));
+	TestEqual(TEXT("Exit walking"), S.Player->GetCharacterMovement()->MovementMode.GetValue(), MOVE_Walking);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHidingUnseen, "FPS_Shooter.Hiding.UnseenAndBlockedExit", SoundFlags)
+bool FHidingUnseen::RunTest(const FString& Parameters)
+{
+	FSoundTestWorld S;
+	S.Player->SetActorLocation({800,0,200});
+	S.Guard->SetActorRotation(FRotator(0,180,0));
+	auto* Locker = S.Source({950,0,200});
+	Locker->Tags.Add(TEXT("Mission.HidingSpot"));
+	auto* Box = NewObject<UBoxComponent>(Locker);
+	Locker->AddInstanceComponent(Box); Box->SetupAttachment(Locker->GetRootComponent());
+	Box->SetBoxExtent({35,60,130}); Box->SetCollisionProfileName(TEXT("BlockAll")); Box->RegisterComponent();
+	auto* AI = CastChecked<AStealthAIController>(S.Guard->GetController());
+	S.Player->EnterHidingSpot(Locker);
+	TestTrue(TEXT("Unobserved entry"), S.Player->IsHiding());
+	TestNull(TEXT("No knowledge of unseen locker"), AI->GetRememberedHidingSpot());
+	S.Player->Tick(.5f);
+	AI->Tick(.2f);
+	TestFalse(TEXT("Concealed player has no sight samples"), AI->IsPlayerVisible());
+	auto* Blocker = S.Source(S.Player->GetActorLocation());
+	auto* Block = NewObject<UBoxComponent>(Blocker);
+	Blocker->AddInstanceComponent(Block); Block->SetupAttachment(Blocker->GetRootComponent());
+	Block->SetBoxExtent({65,65,140}); Block->SetCollisionProfileName(TEXT("BlockAll")); Block->RegisterComponent();
+	TestFalse(TEXT("Exit refuses overlap"), S.Player->ExitHidingSpot());
+	TestTrue(TEXT("Blocked exit stays in cover"), S.Player->IsHiding());
+	Blocker->Destroy();
+	S.Player->RevealHidingSpot();
+	TestFalse(TEXT("Inspection cannot leave invulnerable concealment"), S.Player->IsConcealed());
+	TestTrue(TEXT("Exit succeeds once obstruction removed"), S.Player->ExitHidingSpot());
+	S.Wall({870,0,200},{10,80,140});
+	S.Player->EnterHidingSpot(Locker);
+	TestFalse(TEXT("Cannot enter through a wall"), S.Player->IsHiding());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHidingTransition, "FPS_Shooter.Hiding.DuringEntryAndEmptyInspection", SoundFlags)
+bool FHidingTransition::RunTest(const FString& Parameters)
+{
+	FSoundTestWorld S;
+	S.Player->SetActorLocation({800,0,200});
+	S.Guard->SetActorRotation(FRotator(0,180,0));
+	auto* Locker = S.Source({950,0,200});
+	Locker->Tags.Add(TEXT("Mission.HidingSpot"));
+	auto* Box = NewObject<UBoxComponent>(Locker);
+	Locker->AddInstanceComponent(Box); Box->SetupAttachment(Locker->GetRootComponent());
+	Box->SetBoxExtent({35,60,130}); Box->SetCollisionProfileName(TEXT("BlockAll")); Box->RegisterComponent();
+	auto* AI = CastChecked<AStealthAIController>(S.Guard->GetController());
+	S.Player->EnterHidingSpot(Locker);
+	TestNull(TEXT("Initially behind observer"),AI->GetRememberedHidingSpot());
+	S.Guard->SetActorRotation(FRotator::ZeroRotator);
+	AI->Tick(.1f);
+	TestTrue(TEXT("Turning observer sees the entry transition"), AI->GetRememberedHidingSpot() == Locker);
+	TestTrue(TEXT("Early E exit is allowed"), S.Player->ExitHidingSpot());
+	S.Player->SetActorLocation({-2000,0,200});
+	S.Guard->SetActorLocation({650,0,200});
+	for (int I=0; I<20; ++I) { AI->Tick(.1f); }
+	TestNull(TEXT("Empty locker inspection clears the object"),AI->GetRememberedHidingSpot());
+	TestFalse(TEXT("Empty inspection does not confirm pursuit"),AI->HasActivePursuit());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FEquipmentMaskTest, "FPS_Shooter.SoundEvents.Equipment.ListenerMaskAndRecovery", SoundFlags)
+bool FEquipmentMaskTest::RunTest(const FString& Parameters)
+{
+	FSoundTestWorld Scene;
+	auto* Hearing = Scene.Guard->HearingComponent.Get();
+	auto* Panel = Scene.Spawn<AStealthEquipment>(FVector(300,500,200));
+	Panel->Startup->SoundOffset = FVector(0,-400,0);
+	auto* Emitter = Scene.Emitter(Scene.Source(FVector(0,0,200)));
+	Scene.Guard->GetMesh()->SetCollisionResponseToChannel(ECC_Visibility, ECR_Ignore);
+	auto Step = [&]()
+	{
+		Emitter->EmitSoundEvent(ESoundEventType::Footstep, .22f, 500.f, Scene.Player);
+		return Hearing->LastReceivedSoundStrength;
+	};
+	const float Baseline = Step();
+	TestTrue(TEXT("Direct quiet step reaches the guard"), FMath::IsNearlyEqual(Baseline, .1f));
+	IStealthInteractable::Execute_Interact(Panel, Scene.Player);
+	const auto Start = Panel->Startup->GetLastEmittedEvent();
+	TestTrue(TEXT("Separate motor event with initiating player"), Panel->IsRunning()
+		&& Start.Type == ESoundEventType::Interaction && Start.SourceOwner == Scene.Player
+		&& Start.SourceActor == Panel && Start.SourceLocation.Equals(FVector(300,100,200)));
+	const int32 Before = Hearing->HearingEventId;
+	Step();
+	TestEqual(TEXT("Below background does not enter memory"), Hearing->HearingEventId, Before);
+	TestEqual(TEXT("Emission stays unchanged"), Emitter->GetLastEmittedEvent().EmittedStrength, .22f);
+	TestEqual(TEXT("Earlier step and startup retained"), Hearing->GetRememberedSoundCount(), 2);
+	for (int32 Tick = 0; Tick < 160; ++Tick) { Scene.World->Tick(LEVELTICK_All, .1f); }
+	TestEqual(TEXT("Motor loop does not supply fresh evidence after search timeout"), Hearing->HearingEventId, Before);
+
+	// Same signal, three listeners. Changing the emitter position cannot move the masking field.
+	auto* Edge = Scene.Spawn<ASoundHearingNPC>({300,700,200});
+	auto* Far = Scene.Spawn<ASoundHearingNPC>({300,1200,200});
+	auto Sample = Scene.Event(ESoundEventType::Landing, .20f, FVector(300,100,200));
+	for (auto* NPC : {Scene.Guard, Edge, Far})
+	{
+		NPC->HearingComponent->ClearSoundMemory();
+		NPC->HearingComponent->HearSoundEvent(Sample);
+	}
+	const float NearStrength = Hearing->LastReceivedSoundStrength;
+	const float EdgeStrength = Edge->HearingComponent->LastReceivedSoundStrength;
+	TestTrue(TEXT("Partial masking falls off at the listener"), NearStrength > 0 && NearStrength < EdgeStrength
+		&& EdgeStrength < Sample.Strength && Far->HearingComponent->LastReceivedSoundStrength == Sample.Strength);
+	TestEqual(TEXT("Emitted metadata retained"), Hearing->LastHeardEvent.EmittedStrength, Sample.EmittedStrength);
+	Scene.Wall({300,50,200}, {30,5,80});
+	TestTrue(TEXT("A wall attenuates the background"), AStealthEquipment::NoiseAt(*Scene.Guard) < .04f);
+	Hearing->ClearSoundMemory();
+	TestTrue(TEXT("Screened listener can hear the same ray"), Step() > .06f);
+
+	for (auto Type : {ESoundEventType::Gunshot, ESoundEventType::Door, ESoundEventType::Interaction,
+		ESoundEventType::ThrownObject, ESoundEventType::Footstep, ESoundEventType::Landing})
+	{
+		Hearing->ClearSoundMemory();
+		auto Loud = Scene.Event(Type, .95f, FVector::ZeroVector);
+		Loud.Strength = .15f;
+		Hearing->HearSoundEvent(Loud);
+		TestEqual(TEXT("Priority cues and loud actions survive"), Hearing->LastReceivedSoundStrength, Loud.Strength);
+	}
+	IStealthInteractable::Execute_Interact(Panel, Scene.Player);
+	TestFalse(TEXT("Equipment off"), Panel->IsRunning());
+	TestTrue(TEXT("Stopping does not replay startup"), Panel->Startup->GetLastEmittedEvent().EventId == Start.EventId);
+	TestEqual(TEXT("No residual masking"), AStealthEquipment::NoiseAt(*Scene.Guard), 0.f);
+	Hearing->ClearSoundMemory();
+	TestEqual(TEXT("Identical step restored immediately"), Step(), Baseline);
+	IStealthInteractable::Execute_Interact(Panel, Scene.Player);
+	TestTrue(TEXT("Restart generates a new identity"), Panel->Startup->GetLastEmittedEvent().EventId != Start.EventId);
+	Panel->Destroy();
+	TestEqual(TEXT("Removed motor leaves no background"), AStealthEquipment::NoiseAt(*Scene.Guard), 0.f);
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSoundMetadataTest, "FPS_Shooter.SoundEvents.RayMetadataAndLegacyAPI", SoundFlags)

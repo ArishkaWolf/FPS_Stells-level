@@ -5,6 +5,7 @@
 #include "Animation/AnimationPoseData.h"
 #include "AnimationRuntime.h"
 #include "SoundHearingNPC.h"
+#include "StealthAIController.h"
 #include "TwoBoneIK.h"
 
 namespace
@@ -19,6 +20,11 @@ namespace
 			if (const ASoundHearingNPC* NPC = Cast<ASoundHearingNPC>(Instance->TryGetPawnOwner()))
 			{
 				Idle = NPC->GetIdleAnimation(); Walk = NPC->GetWalkAnimation(); Run = NPC->GetRunAnimation();
+				Inspection = NPC->GetInspectionAnimation();
+				const auto* AI = Cast<AStealthAIController>(NPC->GetController());
+				const bool bInspect = AI && AI->IsInspectingEquipment() && !NPC->IsDead();
+				InspectWeight = FMath::FInterpConstantTo(InspectWeight, bInspect ? 1.0f : 0.0f, DeltaSeconds, 4.0f);
+				InspectTime = InspectWeight > 0.0f ? InspectTime + DeltaSeconds : 0.0f;
 				Fire = NPC->GetFireAnimation(); Hit = NPC->GetHitAnimation(); Death = NPC->GetDeathAnimation();
 				FireAge = NPC->GetFireAnimationAge(); HitAge = NPC->GetHitAnimationAge();
 				DeathAge = NPC->GetDeathAnimationAge(); bDead = NPC->IsDead();
@@ -35,6 +41,13 @@ namespace
 			Output.ResetToRefPose();
 			if (!Idle) { return true; }
 			Sample(Idle, IdleTime, true, Output);
+			if (Inspection && InspectWeight > 0.0f && !bDead)
+			{
+				FPoseContext Observing(Output);
+				Sample(Inspection, InspectTime, true, Observing);
+				FAnimationPoseData IdleData(Output), ObserveData(Observing);
+				FAnimationRuntime::BlendTwoPosesTogether(IdleData, ObserveData, 1.0f - InspectWeight, IdleData);
+			}
 			if (Walk && MoveWeight > KINDA_SMALL_NUMBER)
 			{
 				FPoseContext Moving(Output);
@@ -65,6 +78,8 @@ namespace
 		}
 	private:
 		UAnimSequence* Idle = nullptr;
+		UAnimSequence* Inspection = nullptr;
+		float InspectWeight = 0.0f, InspectTime = 0.0f;
 		UAnimSequence* Walk = nullptr;
 		UAnimSequence* Run = nullptr;
 		UAnimSequence* Fire = nullptr;

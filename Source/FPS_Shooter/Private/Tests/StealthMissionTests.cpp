@@ -22,6 +22,7 @@
 #include "StealthExitZone.h"
 #include "StealthGameMode.h"
 #include "StealthHUD.h"
+#include "StealthKeycard.h"
 #include "StealthObjective.h"
 #include "StealthPlayerController.h"
 #include "Tests/AutomationCommon.h"
@@ -291,6 +292,13 @@ public:
 		Test->TestEqual(TEXT("Reload restores distractions"), Player->GetNoiseMakerCount(), 3);
 		Test->TestFalse(TEXT("Reload resets intel"), Mission->HasObjective());
 		Test->TestFalse(TEXT("Reload clears the keycard"), Mission->HasKeycard());
+		AStealthKeycard* Spare = nullptr;
+		for (TActorIterator<AStealthKeycard> It(World); It; ++It)
+		{
+			Test->TestTrue(TEXT("Reload restores only the spare"), !Spare && It->IsSpare());
+			Spare = *It;
+		}
+		if (!Test->TestNotNull(TEXT("Spare restored on the desk"), Spare)) { return true; }
 		Test->TestFalse(TEXT("Reload clears upload progress"), Mission->HasUploadedData());
 		Test->TestEqual(TEXT("Reload resets the five-stage mission"), Mission->GetMissionStep(), EStealthMissionStep::RetrieveData);
 		Test->TestTrue(TEXT("Reload restores safe start"), Mission->IsActorProtected(Player));
@@ -339,6 +347,21 @@ public:
 		}
 		else if (Stage == 1)
 		{
+			Player->SetActorLocation(FVector(1745, 844, 98));
+			Mission->Tick(0.1f);
+			Spare->Interact_Implementation(Player);
+			Test->TestTrue(TEXT("Early spare grants access"), Mission->HasKeycard());
+			Test->TestEqual(TEXT("Intel still required"), Mission->GetMissionStep(), EStealthMissionStep::RetrieveData);
+			Test->TestFalse(TEXT("Access alone cannot verify the archive"), Mission->VerifyArchive(Player));
+			bool bCarrierDied = false;
+			for (TActorIterator<ASoundHearingNPC> It(World); It; ++It)
+			{
+				if (!It->bCarriesKeycard) { continue; }
+				UGameplayStatics::ApplyDamage(*It, 1000, PC, Player, UDamageType::StaticClass());
+				bCarrierDied = It->IsDead();
+			}
+			Test->TestTrue(TEXT("Carrier neutralized after early pickup"), bCarrierDied);
+			Test->TestFalse(TEXT("No subsequent drop"), bool(TActorIterator<AStealthKeycard>(World)));
 			Player->SetActorLocation(Objective->GetActorLocation() - Objective->GetActorForwardVector() * 150.0 + FVector(0, 0, -2));
 			Mission->Tick(0.1f);
 			const auto PressAndRelease = [PC](FKey Key)
@@ -368,7 +391,7 @@ public:
 			Test->TestTrue(TEXT("Actual map intel collected"), Mission->HasObjective());
 			Test->TestFalse(TEXT("Data alone does not unlock extraction"), Mission->CanExtract());
 			Test->TestTrue(TEXT("Dispatcher upload advances the mission"), Mission->UploadData(Player));
-			Test->TestTrue(TEXT("Keycard is collected"), Mission->CollectKeycard(Player));
+			Test->TestEqual(TEXT("Early pickup skips only retrieval of the keycard"), Mission->GetMissionStep(), EStealthMissionStep::VerifyArchive);
 			Test->TestTrue(TEXT("Archive verification unlocks extraction"), Mission->VerifyArchive(Player));
 			Player->SetActorLocation(Exit->GetActorLocation());
 			Player->UpdateOverlaps();
