@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Camera/CameraComponent.h"
+#include "Components/BoxComponent.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -14,6 +15,7 @@
 #include "NoiseMakerPickup.h"
 #include "Slate/SceneViewport.h"
 #include "SoundHearingNPC.h"
+#include "SoundRayEmitterComponent.h"
 #include "StealthAIController.h"
 #include "StealthCharacter.h"
 #include "StealthExitZone.h"
@@ -26,6 +28,7 @@ namespace
 {
 const FIntPoint Resolutions[] = {{1024, 768}, {1920, 1080}, {2560, 1080}};
 const FName RestartBox(TEXT("RestartMission"));
+}
 
 class FStealthHUDViewportCheck final : public IAutomationLatentCommand
 {
@@ -93,6 +96,16 @@ public:
 		}
 		if (Stage == 1)
 		{
+			Test.TestEqual(TEXT("All four visible reactions are drawn"), HUD->DrawnGuardMarkers.Num(), 4);
+			Test.TestEqual(TEXT("Only the observer gives a bearing"), HUD->DrawnThreatDirections.Num(), 1);
+			for (int32 I = 0; I < HUD->DrawnGuardMarkers.Num(); ++I)
+			{
+				const auto& Rect = HUD->DrawnGuardMarkers[I];
+				for (int32 J = 0; J < I; ++J)
+				{
+					Test.TestFalse(TEXT("Guard markers do not overlap"), Rect.Intersect(HUD->DrawnGuardMarkers[J]));
+				}
+			}
 			Test.TestEqual(TEXT("Only the focused pickup supplies the prompt"), Player->GetInteractionPrompt().ToString(), FString(TEXT("Взять приманки (+1)")));
 			Capture(TEXT("Playing"), Size);
 			if (++ResolutionIndex == UE_ARRAY_COUNT(Resolutions))
@@ -205,7 +218,6 @@ private:
 	double Started = FPlatformTime::Seconds(), ReadyAt = 0;
 	bool bCapturedResult = false;
 };
-}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthHUDViewportTest, "FPS_Shooter.UI.ResponsiveHUDPIE",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -219,6 +231,226 @@ bool FStealthHUDViewportTest::RunTest(const FString& Parameters)
 	}
 	if (!AutomationOpenMap(TEXT("/Game/Laboratory/Maps/ResearchFacility"), true)) { return false; }
 	ADD_LATENT_AUTOMATION_COMMAND(FStealthHUDViewportCheck(*this));
+	return true;
+}
+
+class FStealthFeedbackCheck final : public IAutomationLatentCommand
+{
+public:
+	explicit FStealthFeedbackCheck(FAutomationTestBase& InTest) : Test(InTest) {}
+
+	bool Update() override
+	{
+		if (FPlatformTime::Seconds() - Start > 100) { Test.AddError(TEXT("Feedback PIE timeout")); return true; }
+		UWorld* World = AutomationCommon::GetAnyGameWorld();
+		if (!World || World->WorldType != EWorldType::PIE || !World->HasBegunPlay()) { return false; }
+		const double Now = World->GetTimeSeconds();
+		if (Now < Ready || FScreenshotRequest::IsScreenshotRequested()) { return false; }
+		auto* PC = World->GetFirstPlayerController();
+		auto* Player = PC ? Cast<AStealthCharacter>(PC->GetPawn()) : nullptr;
+		auto* HUD = PC ? Cast<AStealthHUD>(PC->GetHUD()) : nullptr;
+		auto* Client = World->GetGameViewport();
+		auto* Viewport = Client ? Client->GetGameViewport() : nullptr;
+		if (!Player || !HUD || !Viewport) { Test.AddError(TEXT("Missing feedback viewport")); return true; }
+		if (Step >= 2 && Step <= 14 && !Guard.IsValid()) { Test.AddError(TEXT("Missing guard fixture")); return true; }
+		auto* AI = Guard.IsValid() ? CastChecked<AStealthAIController>(Guard->GetController()) : nullptr;
+		auto* Emitter = Player->GetSoundEmitter();
+		Ready = Now + .22;
+		switch (Step++)
+		{
+		case 0:
+			Viewport->SetFixedViewportSize(1280,720);
+			for (TActorIterator<AStealthAIController> It(World); It; ++It) { It->SetActorTickEnabled(false); }
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				if (It->ActorHasTag(TEXT("Greybox.QA.Movement"))) { Origin = It->GetActorLocation(); }
+				if (It->GetActorNameOrLabel() == TEXT("Access / Cabinet 01")) { Locker = *It; }
+			}
+			if (!Test.TestTrue(TEXT("Test clearing and locker"), !Origin.IsZero() && Locker.IsValid())) { return true; }
+			Player->SetActorLocation(Origin);
+			PC->SetControlRotation(FRotator::ZeroRotator);
+			World->GetAuthGameMode<AStealthGameMode>()->Tick(.01f);
+			Ready = Now + 1.1;
+			break;
+		case 1:
+		{
+			Test.TestTrue(TEXT("Quiet HUD has no active feedback"), HUD->DrawnGuardMarkers.IsEmpty()
+				&& HUD->DrawnThreatDirections.IsEmpty() && HUD->DisplayedDetection == 0.f && HUD->DrawnLoudness == 0.f);
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Guard = World->SpawnActor<ASoundHearingNPC>(Origin + FVector(550,0,0), FRotator::ZeroRotator, Params);
+			Guard->GetCharacterMovement()->DisableMovement();
+			Guard->VoiceRange = 0.f;
+			AI = CastChecked<AStealthAIController>(Guard->GetController());
+			AI->SetActorTickEnabled(false);
+			Guard->SoundEmitter->EmitSoundEvent(ESoundEventType::Footstep, 1.f, 50.f);
+			break;
+		}
+		case 2:
+			Test.TestEqual(TEXT("A guard's footsteps leave the player meter silent"), HUD->DrawnLoudness, 0.f);
+			Capture(TEXT("Quiet"));
+			break;
+		case 3:
+		{
+			// A separate source attributed to the player. Deliver one ray to the intended listener.
+			auto* Source = World->SpawnActor<AActor>();
+			auto* Decoy = NewObject<USoundRayEmitterComponent>(Source);
+			Decoy->RegisterComponent();
+			Decoy->EmitSoundEventAtLocation(ESoundEventType::ThrownObject, Origin + FVector(920,0,0), 1.15f, 50.f, Player);
+			Guard->HearingComponent->HearSoundEvent(Decoy->GetLastEmittedEvent());
+			AI->Tick(.02f);
+			Source->Destroy();
+			Test.TestTrue(TEXT("Guard investigates decoy without seeing player"), AI->IsInvestigatingSound() && !AI->IsPlayerVisible());
+			Ready = Now + .06;
+			break;
+		}
+		case 4:
+			Test.TestTrue(TEXT("Visible reaction without visual threat"), HUD->DrawnGuardMarkers.Num() == 1
+				&& HUD->DrawnThreatDirections.IsEmpty() && HUD->DisplayedDetection == 0.f);
+			Test.TestEqual(TEXT("Peak follows original emission"), HUD->DrawnLoudness, 1.15f, .01f);
+			Capture(TEXT("Noise"));
+			break;
+		case 5:
+			Test.TestTrue(TEXT("Loudness fades smoothly"), HUD->DrawnLoudness > 0.f && HUD->DrawnLoudness < 1.15f);
+			Wall = World->SpawnActor<AActor>();
+			{
+				auto* Box = NewObject<UBoxComponent>(Wall.Get());
+				Wall->SetRootComponent(Box);
+				Box->SetBoxExtent({12,130,140});
+				Box->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+				Box->SetCollisionResponseToAllChannels(ECR_Ignore);
+				Box->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
+				Box->RegisterComponent();
+				Box->SetWorldLocation(Origin + FVector(270,0,0));
+			}
+			Ready = Now + .8;
+			break;
+		case 6:
+			Test.TestTrue(TEXT("Wall blocks marker, noise expires"), HUD->DrawnGuardMarkers.IsEmpty() && HUD->DrawnLoudness == 0.f);
+			Wall->SetActorEnableCollision(false);
+			Guard->SetActorRotation(FRotator(0,180,0));
+			AI->Tick(.32f);
+			Emitter->EmitSoundEvent(ESoundEventType::Footstep, .12f, 10.f);
+			Ready = Now + .04;
+			break;
+		case 7:
+			Test.TestTrue(TEXT("Detection interpolates across frames"), HUD->DisplayedDetection > .01f
+				&& HUD->DisplayedDetection < AI->GetDetectionLevel());
+			Test.TestEqual(TEXT("Quiet step has a small peak"), HUD->DrawnLoudness, .12f, .01f);
+			Test.TestTrue(TEXT("Observer in front"), HUD->DrawnThreatDirections.Num() == 1 && HUD->DrawnThreatDirections[0].Y < -.95);
+			Capture(TEXT("Suspicion"));
+			break;
+		case 8:
+		{
+			Test.TestEqual(TEXT("Meter converges"), HUD->DisplayedDetection, AI->GetDetectionLevel(), .02f);
+			// Two independent lines of sight with different detection levels.
+			const FVector Offset(480,-245,0);
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Other = World->SpawnActor<ASoundHearingNPC>(Origin + Offset, (-Offset).Rotation(), Params);
+			Other->GetCharacterMovement()->DisableMovement();
+			Other->VoiceRange = 0.f;
+			auto* SecondAI = CastChecked<AStealthAIController>(Other->GetController());
+			SecondAI->SetActorTickEnabled(false);
+			SecondAI->Tick(.62f);
+			Test.TestTrue(TEXT("Second observer has greater exposure"), SecondAI->GetDetectionLevel() > AI->GetDetectionLevel());
+			Ready = Now + .35;
+			break;
+		}
+		case 9:
+			Test.TestTrue(TEXT("Distinct simultaneous threats"), HUD->DrawnThreatDirections.Num() == 2
+				&& HUD->DrawnGuardMarkers.Num() == 2);
+			Test.TestEqual(TEXT("Meter follows greatest exposure"), HUD->DisplayedDetection,
+				World->GetAuthGameMode<AStealthGameMode>()->GetDetectionLevel(), .02f);
+			Capture(TEXT("Observers"));
+			break;
+		case 10:
+			Other->Destroy();
+			PC->SetControlRotation(FRotator(0,-90,0));
+			break;
+		case 11:
+			Test.TestTrue(TEXT("Camera turn moves threat to right without off-screen label"), HUD->DrawnGuardMarkers.IsEmpty()
+				&& HUD->DrawnThreatDirections.Num() == 1 && HUD->DrawnThreatDirections[0].X > .95);
+			Capture(TEXT("Right"));
+			break;
+		case 12:
+			PC->SetControlRotation(FRotator(0,180,0));
+			break;
+		case 13:
+			Test.TestTrue(TEXT("Observer behind camera"), HUD->DrawnThreatDirections.Num() == 1 && HUD->DrawnThreatDirections[0].Y > .95);
+			PC->SetControlRotation(FRotator::ZeroRotator);
+			Wall->SetActorEnableCollision(true);
+			break;
+		case 14:
+			Test.TestTrue(TEXT("Wall immediately suppresses stale bearings and labels"), HUD->DrawnThreatDirections.IsEmpty()
+				&& HUD->DrawnGuardMarkers.IsEmpty());
+			AI->Tick(2.f);
+			Wall->Destroy();
+			Guard->Destroy();
+			// Enter an actual cabinet with the same interaction used in the mission.
+			Player->SetActorLocation({220,2330,98});
+			PC->SetControlRotation(FRotator(0,180,0));
+			break;
+		case 15:
+			Player->EnterHidingSpot(Locker.Get());
+			Ready = Now + .9;
+			break;
+		case 16:
+			Test.TestTrue(TEXT("Concealed view has no stale directional feedback"), Player->IsConcealed()
+				&& HUD->DrawnGuardMarkers.IsEmpty() && HUD->DrawnThreatDirections.IsEmpty() && HUD->DisplayedDetection == 0.f);
+			Capture(TEXT("Locker"));
+			break;
+		case 17:
+		{
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Guard = World->SpawnActor<ASoundHearingNPC>(FVector(360,2330,98), FRotator::ZeroRotator, Params);
+			Guard->GetCharacterMovement()->DisableMovement();
+			AI = CastChecked<AStealthAIController>(Guard->GetController());
+			AI->SetActorTickEnabled(false);
+			AI->InvestigateLocation({600,2330,98});
+			break;
+		}
+		case 18:
+			Test.TestTrue(TEXT("Reaction inside the viewing slot"), HUD->DrawnGuardMarkers.Num() == 1
+				&& HUD->DrawnThreatDirections.IsEmpty());
+			Capture(TEXT("LockerGuard"));
+			break;
+		case 19:
+			Guard->SetActorLocation({360,2390,98});
+			break;
+		case 20:
+			Test.TestTrue(TEXT("Peripheral mask hides labels outside the slot"), HUD->DrawnGuardMarkers.IsEmpty());
+			break;
+		default:
+			Viewport->SetFixedViewportSize(0,0);
+			return true;
+		}
+		return false;
+	}
+private:
+	void Capture(const TCHAR* Screen)
+	{
+		const FString Directory = FPaths::ProjectSavedDir() / TEXT("InterfaceWork/Screenshots");
+		IFileManager::Get().MakeDirectory(*Directory, true);
+		FScreenshotRequest::RequestScreenshot(Directory / FString::Printf(TEXT("Feedback-%s.png"), Screen), false, false);
+	}
+
+	FAutomationTestBase& Test;
+	TWeakObjectPtr<ASoundHearingNPC> Guard, Other;
+	TWeakObjectPtr<AActor> Wall, Locker;
+	FVector Origin = FVector::ZeroVector;
+	int32 Step = 0;
+	double Start = FPlatformTime::Seconds(), Ready = 1.5;
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthFeedbackTest, "FPS_Shooter.UI.StealthFeedbackPIE",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FStealthFeedbackTest::RunTest(const FString& Parameters)
+{
+	if (!FApp::CanEverRender()) { AddInfo(TEXT("Stealth HUD needs a rendered viewport")); return true; }
+	if (!AutomationOpenMap(TEXT("/Game/Laboratory/Maps/ResearchFacility"), true)) { return false; }
+	ADD_LATENT_AUTOMATION_COMMAND(FStealthFeedbackCheck(*this));
 	return true;
 }
 

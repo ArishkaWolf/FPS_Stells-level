@@ -102,6 +102,9 @@ public:
 	UFUNCTION(BlueprintPure, Category="Sound Rays")
 	FSoundRayEvent GetLastEmittedEvent() const { return LastEmittedEvent; }
 
+	// Peak of emissions attributed to this player, before ray propagation.
+	float GetActionLoudness() const;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
@@ -111,6 +114,8 @@ private:
 	int32 LastFootstepIndex = INDEX_NONE;
 	UPROPERTY(Transient)
 	FSoundRayEvent LastEmittedEvent;
+	float ActionPeak = 0.f;
+	double ActionPeakTime = 0.;
 
 	bool ShouldAutoEmitFootstep() const;
 	void TraceSoundRay(const FVector& RayStart, const FVector& Direction, float StartVolume, int32 ReflectionIndex,

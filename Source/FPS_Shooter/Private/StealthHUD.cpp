@@ -1,6 +1,7 @@
 #include "StealthHUD.h"
 
 #include "Components/AudioComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "CanvasItem.h"
 #include "Engine/Canvas.h"
@@ -11,6 +12,7 @@
 #include "EngineUtils.h"
 #include "Fonts/FontMeasure.h"
 #include "SoundHearingNPC.h"
+#include "SoundRayEmitterComponent.h"
 #include "StealthAIController.h"
 #include "StealthCharacter.h"
 #include "StealthDoor.h"
@@ -31,6 +33,8 @@ const FLinearColor Ink(0.95f, 0.97f, 0.96f, 1.0f);
 const FLinearColor Mint(0.42f, 0.93f, 0.75f, 1.0f);
 const FLinearColor Amber(1.0f, 0.76f, 0.32f, 1.0f);
 const FLinearColor Red(1.0f, 0.36f, 0.32f, 1.0f);
+const FLinearColor NoiseBlue(0.53f, 0.81f, 1.0f);
+const FLinearColor SearchOrange(1.0f, 0.60f, 0.25f);
 const FLinearColor Backdrop(0.015f, 0.023f, 0.03f, 0.68f);
 const FLinearColor AidColor(0.66f, 0.94f, 0.82f);
 const FName RestartHitBox(TEXT("RestartMission"));
@@ -146,6 +150,34 @@ void DrawSupplyIcon(const FStealthCanvas& UI, FVector2D At, bool bMedkit, const 
 			UI.Box(Color, At + FVector2D(X - 1, -3), FVector2D(2, 7));
 			UI.Box(Color, At + FVector2D(X - 0.5, -5), FVector2D(1, 2));
 		}
+	}
+}
+
+void DrawWave(const FStealthCanvas& UI, FVector2D Center, FLinearColor Color)
+{
+	constexpr float Heights[] = {4, 9, 14, 7, 4};
+	for (int32 I = 0; I < UE_ARRAY_COUNT(Heights); ++I)
+	{
+		UI.Box(Color, Center + FVector2D((I - 2) * 3 - 1, -Heights[I] * .5), {2, Heights[I]});
+	}
+}
+
+void DrawActionLoudness(const FStealthCanvas& UI, FVector2D At, float Strength)
+{
+	if (Strength <= .01f) { return; }
+	// A soft step should still light a segment, with headroom up to a loud impact.
+	const float Segments = 9.f * FMath::Pow(FMath::Min(Strength / 1.85f, 1.f), .72f);
+	const float Fade = FMath::SmoothStep(.01f, .09f, Strength);
+	UI.Box(Backdrop.CopyWithNewOpacity(Backdrop.A * Fade), At, {86, 26});
+	DrawWave(UI, At + FVector2D(14, 13), Ink.CopyWithNewOpacity(Fade));
+	for (int32 I = 0; I < 9; ++I)
+	{
+		const float Height = 6.f + I * 1.25f;
+		const FVector2D Bar = At + FVector2D(27 + I * 6, 13 - Height * .5f);
+		const auto& Color = I < 5 ? Mint : I < 8 ? Amber : Red;
+		UI.Box(Track.CopyWithNewOpacity(Fade), Bar, {4, Height});
+		const float Fill = FMath::Clamp(Segments - I, 0.f, 1.f);
+		if (Fill > 0) { UI.Box(Color.CopyWithNewOpacity(Fade * Fill), Bar, {4, Height}); }
 	}
 }
 
@@ -301,6 +333,11 @@ FText AStealthHUD::GetGuardSubtitle() const
 void AStealthHUD::DrawHUD()
 {
 	Super::DrawHUD();
+#if WITH_DEV_AUTOMATION_TESTS
+	DrawnGuardMarkers.Reset();
+	DrawnThreatDirections.Reset();
+	DrawnLoudness = 0.f;
+#endif
 	if (!Canvas || Canvas->ClipX <= 0.0f || Canvas->ClipY <= 0.0f)
 	{
 		return;
@@ -331,7 +368,14 @@ void AStealthHUD::DrawHUD()
 		const float Strength = Character->GetHitFeedback();
 		UI.Box(FLinearColor(0.55f, 0.04f, 0.03f, 0.14f * Strength), FVector2D::ZeroVector, UI.Size);
 	}
-	DrawGuardIndicators();
+	if (Character && Character->IsHiding())
+	{
+		const float W = UI.Size.X, H = UI.Size.Y;
+		UI.Box(FLinearColor(0,0,0,.96f), FVector2D::ZeroVector, FVector2D(W*.31f,H));
+		UI.Box(FLinearColor(0,0,0,.96f), FVector2D(W*.69f,0), FVector2D(W*.31f,H));
+		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,0), FVector2D(W*.38f,H*.27f));
+		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,H*.73f), FVector2D(W*.38f,H*.27f));
+	}
 	const FVector2D Center = UI.Size * 0.5;
 	constexpr float Margin = 22.0f;
 	if (Character) { DrawCompass(UI, Character->GetViewRotation().Yaw); }
@@ -344,8 +388,7 @@ void AStealthHUD::DrawHUD()
 		const FString Caption = Mission->HasExtendedObjectives()
 			? FString::Printf(TEXT("ЭТАП %d/5  •  %s"), 1 + int32(Mission->GetMissionStep()), StageCaption(Stage))
 			: StageCaption(Stage);
-		const float Width = FMath::Min(static_cast<float>(UI.Size.X - 2.0 * Margin),
-			FMath::Max3(220.0f, static_cast<float>(UI.Measure(Caption, 0.76f, Bold).X + 28.0), 525.0f));
+		const float Width = FMath::Min(525.f, float(Center.X) - Margin - 121.f);
 		const TArray<FString> TaskLines = UI.Wrap(Task, Width - 20.0f, 0.94f);
 		const float LineHeight = 17.0f;
 		const float PanelHeight = 21.0f + TaskLines.Num() * LineHeight + 21.0f;
@@ -358,27 +401,13 @@ void AStealthHUD::DrawHUD()
 		}
 		UI.Text(TEXT("[M] Карта   [F2] Чувствительность   [Esc] Меню"), Objective + FVector2D(10, 21.0f + TaskLines.Num() * LineHeight), Muted, 0.76f);
 
-		const float Level = Mission->GetDetectionLevel();
-		if (Level > 0.015f || Stage == EStealthMissionStage::Evade)
+		if (Character && (!Controller || !Controller->IsSensitivityPanelOpen()))
 		{
-			const FLinearColor ThreatColor = Stage == EStealthMissionStage::Evade ? Red : Amber;
-			const FVector2D Meter(Center.X - 63, Objective.Y + PanelHeight + 6);
-			UI.Box(Backdrop, Meter, FVector2D(126, 28));
-			UI.Center(Stage == EStealthMissionStage::Evade ? TEXT("ПРЕСЛЕДОВАНИЕ") : TEXT("ОБНАРУЖЕНИЕ"),
-				Meter + FVector2D(63, 10), ThreatColor, 0.78f, Bold);
-			UI.Bar(Meter + FVector2D(10, 20), FVector2D(106, 4), Level, ThreatColor);
+			DrawGuardIndicators(*Character, Stage == EStealthMissionStage::Evade);
 		}
 	}
 
 	if (!Character) { return; }
-	if (Character->IsHiding())
-	{
-		const float W = UI.Size.X, H = UI.Size.Y;
-		UI.Box(FLinearColor(0,0,0,.96f), FVector2D::ZeroVector, FVector2D(W*.31f,H));
-		UI.Box(FLinearColor(0,0,0,.96f), FVector2D(W*.69f,0), FVector2D(W*.31f,H));
-		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,0), FVector2D(W*.38f,H*.27f));
-		UI.Box(FLinearColor(0,0,0,.85f), FVector2D(W*.31f,H*.73f), FVector2D(W*.38f,H*.27f));
-	}
 
 	if (Controller && Controller->IsSensitivityPanelOpen())
 	{
@@ -435,6 +464,14 @@ void AStealthHUD::DrawHUD()
 	const float Health = Character->GetHealthFraction();
 	DrawSupplyIcon(UI, Vitals + FVector2D(14, 13), true, Health > 0.3f ? Ink : Red);
 	UI.Bar(Vitals + FVector2D(27, 11), FVector2D(90, 4), Health, Health > 0.3f ? Ink : Red);
+	if (const auto* Emitter = Character->GetSoundEmitter())
+	{
+		const float Loudness = Emitter->GetActionLoudness();
+		DrawActionLoudness(UI, Vitals + FVector2D(134, 0), Loudness);
+#if WITH_DEV_AUTOMATION_TESTS
+		DrawnLoudness = Loudness;
+#endif
+	}
 
 	const FVector2D Inventory(UI.Size.X - Margin - 143, FootY - 54);
 	UI.Box(Backdrop, Inventory, FVector2D(143, 54));
@@ -667,55 +704,192 @@ void AStealthHUD::DrawTacticalMap(const AStealthGameMode& Mission, const AStealt
 	UI.Text(TEXT("Игра на паузе"), At + FVector2D(24, 432), Muted, 0.86f);
 }
 
-void AStealthHUD::DrawGuardIndicators()
+namespace
+{
+struct FVisualThreat
+{
+	FVector2D Direction;
+	float Level;
+	bool bConfirmed;
+};
+
+void DrawBearing(const FStealthCanvas& UI, const FVisualThreat& Threat, TConstArrayView<FBox2D> Markers)
+{
+	const FVector2D Axis = Threat.Direction;
+	const FVector2D Side(-Axis.Y, Axis.X);
+	const FVector2D Center = UI.Size * .5;
+	const FLinearColor Color = Threat.bConfirmed ? Red : Amber;
+	// Slide along the same bearing if a label occupies the usual position.
+	FVector2D Base = Center + Axis * 80.;
+	for (const double Radius : {80., 56., 104., 34.})
+	{
+		const FVector2D Candidate = Center + Axis * Radius;
+		if (!Markers.ContainsByPredicate([&](const FBox2D& Rect) { return Rect.ExpandBy(18.).IsInside(Candidate); }))
+		{
+			Base = Candidate;
+			break;
+		}
+	}
+	const FVector2D Tip = Base + Axis * 8.;
+	UI.Triangle(Tip + Axis * 2., Base - Side * 8., Base + Side * 8., Panel);
+	UI.Triangle(Tip, Base - Side * 6., Base + Side * 6., Color);
+	const FVector2D Band = Base - Axis * 4.;
+	UI.Line(Band - Side * 14., Band + Side * 14., Panel, 5);
+	const FVector2D Fill = Side * (3.f + 10.f * Threat.Level);
+	UI.Line(Band - Fill, Band + Fill, Color, 2.5f);
+}
+
+void DrawStateIcon(const FStealthCanvas& UI, const FVector2D At, EStealthAIState State, bool bNoise)
+{
+	if (bNoise) { DrawWave(UI, At, Panel); }
+	else if (State == EStealthAIState::Search)
+	{
+		const FVector2D Center = At - FVector2D(1.5, 1.5);
+		for (int32 I = 0; I < 12; ++I)
+		{
+			UI.Line(Center + FVector2D(4, 0).GetRotated(I * 30.), Center + FVector2D(4, 0).GetRotated((I+1) * 30.), Panel, 1.7f);
+		}
+		UI.Line(Center + FVector2D(3,3), Center + FVector2D(7,7), Panel, 2);
+	}
+	else
+	{
+		UI.Center(State == EStealthAIState::Chase ? TEXT("!") : State == EStealthAIState::Suspicious ? TEXT("?") : TEXT(">"),
+			At, Panel, .91f, Bold);
+	}
+}
+}
+
+void AStealthHUD::DrawGuardIndicators(const AStealthCharacter& Character, bool bPursued)
 {
 	const APlayerController* PC = GetOwningPlayerController();
 	if (!PC) { return; }
-
 	const FStealthCanvas UI(*this, *Canvas);
 	FVector Eye;
-	FRotator ViewRotation;
-	PC->GetPlayerViewPoint(Eye, ViewRotation);
-	const FVector Forward = ViewRotation.Vector();
+	FRotator View;
+	PC->GetPlayerViewPoint(Eye, View);
+	const FVector Forward = View.Vector();
+	const FVector Facing = FRotator(0, View.Yaw, 0).Vector();
+	const FVector Right(-Facing.Y, Facing.X, 0);
+	const bool bHiding = Character.IsHiding();
+	const FBox2D Window = bHiding
+		? FBox2D({UI.Size.X * .31, UI.Size.Y * .27}, {UI.Size.X * .69, UI.Size.Y * .73})
+		: FBox2D({6, 105}, UI.Size - FVector2D(6, 64));
+	TArray<FBox2D, TInlineAllocator<8>> Occupied;
+	TArray<FVisualThreat, TInlineAllocator<8>> Threats;
+	float Level = 0.f;
+	bool bChasing = false;
+	bool bConfirmed = false;
 	for (TActorIterator<ASoundHearingNPC> It(GetWorld()); It; ++It)
 	{
 		const ASoundHearingNPC& Guard = **It;
 		const auto* AI = Cast<AStealthAIController>(Guard.GetController());
-		if (!AI || Guard.IsDead() || !AI->IsPlayerVisible()) { continue; }
+		if (!AI || Guard.IsDead() || Guard.IsHidden() || !Guard.GetMesh()->IsVisible() || Guard.GetMesh()->bHiddenInGame) { continue; }
+		const EStealthAIState State = AI->GetAIState();
+		bChasing |= State == EStealthAIState::Chase;
+		const float Detection = AI->GetDetectionLevel();
+		Level = FMath::Max(Level, Detection);
+		const bool bWatching = AI->IsPlayerVisible() && !Character.IsConcealed() && Detection > .015f;
+		const FVector Offset = Guard.GetActorLocation() - Eye;
+		const bool bCanMark = State != EStealthAIState::Patrol && Offset.Dot(Forward) > 0.
+			&& Offset.SizeSquared() <= FMath::Square(2500.);
+		if (!bCanMark && !bWatching) { continue; }
 
-		const TCHAR* Icon;
-		FLinearColor Color;
-		switch (AI->GetAIState())
-		{
-		case EStealthAIState::Suspicious: Icon = TEXT("?"); Color = Amber; break;
-		case EStealthAIState::Investigate: Icon = TEXT(">"); Color = FLinearColor(0.53f, 0.81f, 1.0f); break;
-		case EStealthAIState::Search: Icon = TEXT("..."); Color = FLinearColor(1.0f, 0.60f, 0.25f); break;
-		case EStealthAIState::Chase: Icon = TEXT("!"); Color = Red; break;
-		default: continue;
-		}
-
+		// Observer sight and camera visibility are independent. Require a clear ray
+		// to an actual body sample, never to the empty space above the head.
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(GuardHUD), true, &Character);
+		Query.AddIgnoredActor(&Guard);
 		const float HalfHeight = Guard.GetSimpleCollisionHalfHeight();
-		const FVector Head = Guard.GetActorLocation() + FVector(0, 0, HalfHeight * 0.75f);
-		const FVector ToGuard = Head - Eye;
-		if (ToGuard.SizeSquared() > FMath::Square(2500.0) || FVector::DotProduct(Forward, ToGuard) <= 0.0)
+		bool bClear = false, bOnScreen = false;
+		for (const float Fraction : {.74f, .32f, -.16f})
 		{
-			continue;
-		}
-		const FVector Screen = Project(Head + FVector(0, 0, 41), false);
-		const FVector2D Anchor(Screen.X / UI.Scale, Screen.Y / UI.Scale);
-		const FString Label = AI->GetStateDisplayName().ToString();
-		const float Width = UI.Measure(Label, 0.74f).X + 36.0f;
-		const FVector2D At(Anchor.X - Width * 0.5f, Anchor.Y - 22);
-		if (At.X < 4 || At.Y < 4 || At.X + Width > UI.Size.X - 4 || Anchor.Y > UI.Size.Y - 4)
-		{
-			continue;
+			const FVector Sample = Guard.GetActorLocation() + FVector(0,0,HalfHeight * Fraction);
+			bool bInView = false;
+			if (bCanMark)
+			{
+				const FVector Pixel = Project(Sample, false);
+				bInView = Window.IsInside(FVector2D(Pixel.X, Pixel.Y) / UI.Scale);
+			}
+			if (!bInView && (!bWatching || bClear)) { continue; }
+			if (GetWorld()->LineTraceTestByChannel(Eye, Sample, ECC_Visibility, Query)) { continue; }
+			bClear = true;
+			if (bInView) { bOnScreen = true; break; }
 		}
 
-		UI.Box(Panel, At, FVector2D(Width, 22));
-		UI.Box(Color, At + FVector2D(3, 3), FVector2D(20, 16));
-		UI.Center(Icon, At + FVector2D(13, 11), Panel, 0.82f);
-		UI.Text(Label, At + FVector2D(29, 11 - UI.Measure(Label, 0.74f).Y * 0.5), Ink, 0.74f);
+		if (bWatching && bClear && (!bHiding || bOnScreen))
+		{
+			const bool bChase = State == EStealthAIState::Chase;
+			bConfirmed |= bChase;
+			const FVector2D Direction(Offset.Dot(Right), -Offset.Dot(Facing));
+			Threats.Add({Direction.GetSafeNormal(), Detection, bChase});
+		}
+		if (!bOnScreen) { continue; }
+
+		const bool bNoise = AI->IsInvestigatingSound();
+		const FLinearColor Color = State == EStealthAIState::Chase ? Red : State == EStealthAIState::Search
+			? SearchOrange : State == EStealthAIState::Investigate ? NoiseBlue : Amber;
+		const TCHAR* Label = State == EStealthAIState::Chase ? TEXT("ПОГОНЯ") : State == EStealthAIState::Search
+			? TEXT("ПОИСК") : State == EStealthAIState::Suspicious ? TEXT("ПОДОЗРЕНИЕ") : bNoise ? TEXT("ШУМ") : TEXT("ПРОВЕРКА");
+		const FVector Screen = Project(Guard.GetActorLocation() + FVector(0, 0, HalfHeight + 15), false);
+		const FVector2D Anchor(Screen.X / UI.Scale, Screen.Y / UI.Scale);
+		const FVector2D TextSize = UI.Measure(Label, .73f, Bold);
+		// Keep the marker attached to its guard. Drop the caption when crowded.
+		for (bool bCompact : {false, true})
+		{
+			// The central meter already names this observer's suspicion.
+			if (!bCompact && bWatching && !bPursued && State == EStealthAIState::Suspicious) { continue; }
+			const FVector2D Size(bCompact ? 22. : TextSize.X + 32., 20);
+			const FVector2D At(FMath::Clamp(Anchor.X - Size.X * .5, Window.Min.X, Window.Max.X - Size.X),
+				FMath::Max(Window.Min.Y, Anchor.Y - 24.));
+			const FBox2D Bounds(At, At + Size);
+			if (Bounds.Max.Y + 4 > Window.Max.Y || Occupied.ContainsByPredicate([&](const FBox2D& Other)
+				{ return Other.Intersect(Bounds.ExpandBy(3.)); })) { continue; }
+			Occupied.Add(Bounds);
+			UI.Box(Panel, At, Size);
+			UI.Box(Color, At + FVector2D(2,2), {18,16});
+			DrawStateIcon(UI, At + FVector2D(11,10), State, bNoise);
+			if (!bCompact) { UI.Text(Label, At + FVector2D(25, 10 - TextSize.Y * .5), Ink, .73f, Bold); }
+			const FVector2D Pin = At + FVector2D(Size.X * .5, 20);
+			UI.Triangle(Pin - FVector2D(4,0), Pin + FVector2D(4,0), Pin + FVector2D(0,4), Color);
+#if WITH_DEV_AUTOMATION_TESTS
+			DrawnGuardMarkers.Add(Bounds);
+#endif
+			break;
+		}
 	}
+
+	// Strongest observer wins when bearings are nearly identical. Never keep
+	// a direction after contact ends, even while the anonymous meter decays.
+	Threats.Sort([](const FVisualThreat& A, const FVisualThreat& B)
+	{
+		return A.bConfirmed != B.bConfirmed ? A.bConfirmed : A.Level > B.Level;
+	});
+	TArray<FVector2D, TInlineAllocator<8>> Bearings;
+	for (const auto& Threat : Threats)
+	{
+		if (Bearings.ContainsByPredicate([&](FVector2D D) { return (D | Threat.Direction) > .92; })) { continue; }
+		Bearings.Add(Threat.Direction);
+		DrawBearing(UI, Threat, Occupied);
+#if WITH_DEV_AUTOMATION_TESTS
+		DrawnThreatDirections.Add(Threat.Direction);
+#endif
+	}
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	const float Delta = LastDetectionUpdate < 0. ? GetWorld()->GetDeltaSeconds() : float(Now - LastDetectionUpdate);
+	LastDetectionUpdate = Now;
+	const float Speed = Level > DisplayedDetection ? 18.f : 10.f;
+	DisplayedDetection = FMath::Lerp(DisplayedDetection, Level, 1.f - FMath::Exp(-Speed * FMath::Max(0.f, Delta)));
+	if (FMath::Abs(DisplayedDetection - Level) < .001f) { DisplayedDetection = Level; }
+	if (DisplayedDetection < .015f && !bPursued) { return; }
+
+	const bool bSearching = bPursued && !bChasing;
+	const FLinearColor Color = bChasing ? Red : bSearching ? SearchOrange : Amber;
+	const FVector2D Meter(UI.Size.X * .5 - 66., 52);
+	const bool bShowBar = DisplayedDetection >= .015f;
+	UI.Box(Backdrop, Meter, {132, bShowBar ? 28. : 20.});
+	UI.Center(bConfirmed ? TEXT("ВАС ЗАМЕТИЛИ") : bChasing ? TEXT("ПОГОНЯ") : bSearching ? TEXT("ПОИСК") : TEXT("ПОДОЗРЕНИЕ"),
+		Meter + FVector2D(66, 10), Color, .78f, Bold);
+	if (bShowBar) { UI.Bar(Meter + FVector2D(10, 20), {112, 4}, DisplayedDetection, Color); }
 }
 
 void AStealthHUD::DrawMissionResult(const AStealthGameMode& Mission)

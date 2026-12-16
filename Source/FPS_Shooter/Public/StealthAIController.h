@@ -73,6 +73,7 @@ public:
 	bool IsInspectingEquipment() const;
 	const FGuardReport& GetLastReceivedReport() const { return LastReceivedReport; }
 	bool IsSupportingGuard() const { return bSupporting; }
+	bool IsInvestigatingSound() const { return AIState == EStealthAIState::Investigate && bHasSoundFocus; }
 	bool HasCheckedBody(const ASoundHearingNPC* Body) const;
 
 	UPROPERTY(EditAnywhere, Category="Awareness", meta=(ClampMin="0", Units="cm"))

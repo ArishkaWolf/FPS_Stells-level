@@ -125,6 +125,13 @@ void USoundRayEmitterComponent::EmitSoundEvent(ESoundEventType Type, float Volum
 	if (GetOwner()) { EmitSoundEventAtLocation(Type, GetOwner()->GetActorLocation(), VolumeOverride, DistanceOverride, SourceOwner); }
 }
 
+float USoundRayEmitterComponent::GetActionLoudness() const
+{
+	if (!GetWorld() || ActionPeak <= 0.f) { return 0.f; }
+	const float Age = float(GetWorld()->GetTimeSeconds() - ActionPeakTime);
+	return ActionPeak * (1.f - FMath::SmoothStep(.09f, .92f, Age));
+}
+
 void USoundRayEmitterComponent::EmitSoundEventAtLocation(ESoundEventType Type, FVector Location,
 	float VolumeOverride, float DistanceOverride, AActor* SourceOwner)
 {
@@ -158,6 +165,17 @@ void USoundRayEmitterComponent::EmitSoundEventAtLocation(ESoundEventType Type, F
 	Event.MemoryDuration = ForgetSpeed > KINDA_SMALL_NUMBER ? 1.0f / ForgetSpeed : 60.0f;
 	Event.RayDistance = RayDistance;
 	LastEmittedEvent = Event;
+	// Doors, thrown objects and switches emit from their own component. Attribute
+	// them to the initiating pawn without overwriting its ray metadata.
+	if (const APawn* Player = Cast<APawn>(ResponsibleActor); Player && Player->IsPlayerControlled())
+	{
+		auto* Meter = Player->FindComponentByClass<USoundRayEmitterComponent>();
+		if (Meter && Event.EmittedStrength >= Meter->GetActionLoudness())
+		{
+			Meter->ActionPeak = Event.EmittedStrength;
+			Meter->ActionPeakTime = Event.TimeSeconds;
+		}
+	}
 	const FVector Origin = Location;
 	const FVector Forward = Owner->GetActorForwardVector().GetSafeNormal();
 	const float OwnerYawDegrees = Owner->GetActorRotation().Yaw;

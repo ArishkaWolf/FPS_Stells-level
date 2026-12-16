@@ -27,7 +27,16 @@ private:
 	FText GuardSubtitle;
 	double SubtitleUntil = 0;
 	bool bUrgentSubtitle = false;
-	void DrawGuardIndicators();
+	void DrawGuardIndicators(const AStealthCharacter& Character, bool bPursued);
+	float DisplayedDetection = 0.f;
+	double LastDetectionUpdate = -1.;
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FStealthFeedbackCheck;
+	friend class FStealthHUDViewportCheck;
+	TArray<FBox2D> DrawnGuardMarkers;
+	TArray<FVector2D> DrawnThreatDirections;
+	float DrawnLoudness = 0.f;
+#endif
 	void DrawMissionResult(const AStealthGameMode& Mission);
 	void DrawTacticalMap(const AStealthGameMode& Mission, const AStealthCharacter& Character);
 
