@@ -131,9 +131,11 @@ public:
 		{
 			if (Route == TEXT("Retreat"))
 			{
-				if (!bEscaped && Time < 50) { return false; }
+				if ((!bEscaped || Mission->IsPlayerPursued()) && Time < 60) { return false; }
 				Test.TestTrue(TEXT("Gate lost the player after retreat through the airlock to the ward"),
 					bChased && bEscaped && !Mission->IsActorProtected(Player) && Player->GetHealth() > 0);
+				Test.TestFalse(TEXT("Confirmed search expires after breaking contact"), Mission->IsPlayerPursued());
+				Test.TestEqual(TEXT("One pursuit during retreat"), Mission->GetMissionStats().DetectionEpisodes, 1);
 				Test.AddInfo(FString::Printf(TEXT("Reached ward after pursuit at %.2fs with %.0f health"), Time, Player->GetHealth()));
 				return true;
 			}
