@@ -71,12 +71,12 @@ struct FStealthCanvas
 	}
 
 	void Text(const FString& Value, FVector2D At, const FLinearColor& Color = Ink, float FontScale = 1.0f,
-		FName Typeface = Regular) const
+		FName Typeface = Regular, bool bShadow = true) const
 	{
 		const FVector2D Pixel = At * Scale;
 		FCanvasTextStringViewItem Item(FVector2D(FMath::RoundToDouble(Pixel.X), FMath::RoundToDouble(Pixel.Y)),
 			Value, Font(FontScale, Typeface), Color);
-		Item.EnableShadow(FLinearColor(0, 0, 0, 0.8f), FVector2D(Scale, Scale));
+		if (bShadow) { Item.EnableShadow(FLinearColor(0, 0, 0, 0.8f), FVector2D(Scale, Scale)); }
 		Surface.DrawItem(Item);
 	}
 
@@ -87,9 +87,9 @@ struct FStealthCanvas
 	}
 
 	void Center(const FString& Value, FVector2D At, const FLinearColor& Color = Ink, float FontScale = 1.0f,
-		FName Typeface = Regular) const
+		FName Typeface = Regular, bool bShadow = true) const
 	{
-		Text(Value, At - Measure(Value, FontScale, Typeface) * 0.5, Color, FontScale, Typeface);
+		Text(Value, At - Measure(Value, FontScale, Typeface) * 0.5, Color, FontScale, Typeface, bShadow);
 	}
 
 	TArray<FString> Wrap(const FString& Value, float MaxWidth, float FontScale, FName Typeface = Regular) const
@@ -404,6 +404,15 @@ void AStealthHUD::DrawHUD()
 		if (Character && (!Controller || !Controller->IsSensitivityPanelOpen()))
 		{
 			DrawGuardIndicators(*Character, Stage == EStealthMissionStage::Evade);
+		}
+		if (const auto* Facility = Cast<AStealthLaboratoryGameMode>(Mission);
+			Facility && Facility->IsSecurityAnnouncementActive())
+		{
+			const FVector2D At = Objective + FVector2D(0, PanelHeight + 6);
+			UI.Box(Panel, At, {Width, 44});
+			UI.Box(Amber, At, {2, 44});
+			UI.Text(TEXT("НЕСАНКЦИОНИРОВАННЫЙ ДОСТУП К АРХИВУ"), At + FVector2D(10, 5), Amber, .8f, Bold);
+			UI.Text(TEXT("Охране проверить помещения."), At + FVector2D(10, 22), Ink, .94f);
 		}
 	}
 
@@ -896,24 +905,45 @@ void AStealthHUD::DrawMissionResult(const AStealthGameMode& Mission)
 {
 	const FStealthCanvas UI(*this, *Canvas);
 	const FVector2D Center = UI.Size * 0.5;
-	const FVector2D At = Center - FVector2D(206, 125);
+	const FVector2D At = Center - FVector2D(220, 184);
 	const bool bWon = Mission.GetMissionState() == EStealthMissionState::Won;
 	const FLinearColor Accent = bWon ? Mint : Red;
 	UI.Box(FLinearColor(0.01f, 0.02f, 0.03f, 0.82f), FVector2D::ZeroVector, UI.Size);
-	UI.Box(Panel, At, FVector2D(412, 250));
-	UI.Box(Accent, At, FVector2D(412, 3));
+	UI.Box(Panel, At, FVector2D(440, 368));
+	UI.Box(Accent, At, FVector2D(440, 3));
 
 	UI.Center(bWon ? TEXT("МИССИЯ ВЫПОЛНЕНА") : TEXT("МИССИЯ ПРОВАЛЕНА"),
-		At + FVector2D(206, 42), Accent, 1.7f, Bold);
-	UI.Center(bWon ? TEXT("Данные получены. Эвакуация завершена.") : TEXT("Охрана вас нейтрализовала."),
-		At + FVector2D(206, 78), Ink);
-	UI.Box(Track, At + FVector2D(29, 105), FVector2D(354, 1));
-	const int32 Seconds = FMath::FloorToInt(Mission.GetMissionTime());
+		At + FVector2D(220, 32), Accent, 1.22f, Bold);
+	const TCHAR* Result = TEXT("Охрана вас нейтрализовала.");
+	switch (Mission.GetMissionRating())
+	{
+	case EStealthRating::Ghost: Result = TEXT("Призрак"); break;
+	case EStealthRating::QuietInfiltration: Result = TEXT("Тихое проникновение"); break;
+	case EStealthRating::UnseenEscape: Result = TEXT("Незаметный побег"); break;
+	case EStealthRating::Mixed: Result = TEXT("Смешанное прохождение"); break;
+	case EStealthRating::Unrated: break;
+	}
+	UI.Center(Result, At + FVector2D(220, 65), Ink, bWon ? 1.68f : 1.2f, Bold);
+	const FStealthMissionStats& Stats = Mission.GetMissionStats();
+	const int32 Seconds = FMath::FloorToInt(Stats.ElapsedSeconds);
 	UI.Center(FString::Printf(TEXT("ВРЕМЯ  %02d:%02d      ДАННЫЕ  %s"), Seconds / 60, Seconds % 60,
-		Mission.HasObjective() ? TEXT("ПОЛУЧЕНЫ") : TEXT("НЕ ПОЛУЧЕНЫ")), At + FVector2D(206, 128), Muted, 0.88f);
+		Mission.HasObjective() ? TEXT("ПОЛУЧЕНЫ") : TEXT("НЕ ПОЛУЧЕНЫ")), At + FVector2D(220, 99), Muted, 0.88f);
 
-	const FVector2D ButtonAt = At + FVector2D(29, 157);
-	const FVector2D ButtonSize(354, 43);
+	UI.Box(Track, At + FVector2D(30, 120), FVector2D(380, 1));
+	auto Row = [&](int32 Index, const TCHAR* Label, const FString& Value)
+	{
+		const double Y = 134 + Index * 27;
+		UI.Text(Label, At + FVector2D(32, Y), Muted);
+		UI.Right(Value, At + FVector2D(408, Y), Ink, 1.f, Bold);
+	};
+	Row(0, TEXT("Обнаружения"), FString::FromInt(Stats.DetectionEpisodes));
+	Row(1, TEXT("Подозрения"), FString::FromInt(Stats.VisualSuspicions));
+	Row(2, TEXT("Охранников нейтрализовано"), FString::FromInt(Stats.GuardsNeutralized));
+	Row(3, TEXT("Полученный урон"), FText::AsNumber(Stats.DamageTaken).ToString());
+	Row(4, TEXT("Приманок использовано"), FString::FromInt(Stats.DecoysUsed));
+
+	const FVector2D ButtonAt = At + FVector2D(30, 282);
+	const FVector2D ButtonSize(380, 43);
 	AddHitBox(ButtonAt * UI.Scale, ButtonSize * UI.Scale, RestartHitBox, true);
 	float MouseX, MouseY;
 	const APlayerController* PC = GetOwningPlayerController();
@@ -921,8 +951,8 @@ void AStealthHUD::DrawMissionResult(const AStealthGameMode& Mission)
 		&& GetHitBoxAtCoordinates(FVector2D(MouseX, MouseY), true) == GetHitBoxWithName(RestartHitBox);
 	const FLinearColor ButtonColor = bHovered ? FMath::Lerp(Accent, FLinearColor::White, 0.25f) : Accent;
 	UI.Box(ButtonColor, ButtonAt, ButtonSize);
-	UI.Center(TEXT("Перезапустить миссию"), ButtonAt + ButtonSize * 0.5, Panel, 1.16f, Bold);
-	UI.Center(TEXT("Enter / кнопка меню"), At + FVector2D(206, 224), Muted, 0.78f);
+	UI.Center(TEXT("Перезапустить миссию"), ButtonAt + ButtonSize * 0.5, Panel, 1.16f, Bold, false);
+	UI.Center(TEXT("Enter / кнопка меню"), At + FVector2D(220, 345), Muted, 0.78f);
 }
 
 void AStealthHUD::NotifyHitBoxClick(FName BoxName)

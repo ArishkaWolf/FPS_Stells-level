@@ -278,7 +278,8 @@ void ASoundHearingNPC::Die()
 	}
 	// Leave the final death pose visible; the corpse never blocks navigation or extraction.
 	SetActorEnableCollision(false);
-	const AStealthGameMode* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>();
+	AStealthGameMode* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>();
+	if (Mission) { Mission->RecordGuardNeutralized(); }
 	if (bCarriesKeycard && Mission && Mission->HasExtendedObjectives() && !Mission->HasKeycard())
 	{
 		const FVector Ground = GetActorLocation() - FVector(0, 0, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());

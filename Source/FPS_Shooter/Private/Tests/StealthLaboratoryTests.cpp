@@ -131,6 +131,8 @@ public:
 			{
 				Carrier->SetActorLocation(FVector(4810, 1700, 98));
 				Carrier->TakeDamage(1000, FDamageEvent(), PC, Player);
+				Carrier->TakeDamage(1000, FDamageEvent(), PC, Player);
+				Test.TestEqual(TEXT("Repeat damage cannot count a body twice"), Mission->GetMissionStats().GuardsNeutralized, 1);
 				for (TActorIterator<AStealthKeycard> It(World); It; ++It)
 				{
 					if (It->IsSpare()) { continue; }
@@ -204,6 +206,8 @@ public:
 			Player->UpdateOverlaps();
 			Exit->Tick(.1f);
 			Test.TestEqual(TEXT("Extraction ends the actual mission"), Mission->GetMissionState(), EStealthMissionState::Won);
+			Test.TestEqual(TEXT("Archive route rating"), Mission->GetMissionRating(),
+				bNoKills ? EStealthRating::Ghost : EStealthRating::Mixed);
 			if (bNoKills)
 			{
 				int32 Survivors = 0;

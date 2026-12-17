@@ -107,6 +107,34 @@ namespace
 	};
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNPCSecurityOrderTest, "FPS_Shooter.NPC.Hunted.SecurityOrder", NPCFlags)
+bool FNPCSecurityOrderTest::RunTest(const FString& Parameters)
+{
+	FNPCTestWorld Scene;
+	const FVector Posts[] = {{240,80,200}, {500,160,200}};
+	TestTrue(TEXT("Available patrol accepts a room assignment"), Scene.AI->StartSecuritySearch(Posts));
+	TestFalse(TEXT("No duplicate order during the sweep"), Scene.AI->StartSecuritySearch(Posts));
+	TestEqual(TEXT("Only prepared stops"), Scene.AI->GetSearchPointCount(), 2);
+	TestFalse(TEXT("Security assignment is not pursuit"), Scene.Mission->IsPlayerPursued());
+	Scene.Advance(2.5f);
+	TestEqual(TEXT("Progress to the second post"), Scene.AI->GetCurrentSearchPoint(), Posts[1]);
+	Scene.Advance(2.5f);
+	TestEqual(TEXT("Bounded sweep resumes patrol"), Scene.AI->GetAIState(), EStealthAIState::Patrol);
+	TestTrue(TEXT("Patrol available for a new assignment"), Scene.AI->StartSecuritySearch(Posts));
+	const FVector Sound(-560,100,200);
+	Scene.Guard->HearingComponent->HearSoundAtLocation(Sound, .9f);
+	Scene.Advance(.1f);
+	TestTrue(TEXT("Hearing interrupts security order"), !Scene.AI->IsSecuritySearch()
+		&& Scene.AI->IsInvestigatingSound() && Scene.AI->GetInvestigationLocation().Equals(Sound));
+	TestFalse(TEXT("An order cannot override the investigation"), Scene.AI->StartSecuritySearch(Posts));
+	Scene.Player->SetActorLocation({250,0,200});
+	Scene.Guard->SetActorRotation(FRotator::ZeroRotator);
+	Scene.Advance(1.f);
+	TestTrue(TEXT("Sight still confirms pursuit"), Scene.AI->HasActivePursuit());
+	TestFalse(TEXT("A real chase cannot be cleared by a security order"), Scene.AI->StartSecuritySearch(Posts));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNPCBodyTest, "FPS_Shooter.NPC.Communication.Body", NPCFlags)
 bool FNPCBodyTest::RunTest(const FString& Parameters)
 {

@@ -144,6 +144,13 @@ void AStealthAIController::UpdateSight(float DeltaSeconds)
 			SearchOrigin = Sight.Location;
 			SetFocalPoint(Sight.Location);
 		}
+		// Suspicious can also originate from a noise, a body or a partner.
+		// Mark the first actual sighting even if the state was already active.
+		if (!bVisualSuspicion)
+		{
+			if (auto* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>()) { Mission->RecordVisualSuspicion(); }
+			bVisualSuspicion = true;
+		}
 	}
 }
 
@@ -284,15 +291,37 @@ void AStealthAIController::UpdateState(float DeltaSeconds)
 	}
 }
 
-void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& FocusLocation)
+bool AStealthAIController::CanTakeSecurityOrder() const
+{
+	return IsActorTickEnabled() && ControlledNPC.IsValid() && !ControlledNPC->IsDead()
+		&& AIState == EStealthAIState::Patrol && !HasActivePursuit() && !bPlayerVisible
+		&& !HidingTarget.IsValid() && !bHasSoundFocus;
+}
+
+bool AStealthAIController::StartSecuritySearch(TConstArrayView<FVector> Points)
+{
+	if (!CanTakeSecurityOrder() || Points.IsEmpty()) { return false; }
+	// A sweep is a route, not evidence. Never set LastKnownPlayerLocation or bSearchingForPlayer.
+	SetAIState(EStealthAIState::Search, Points[0], Points);
+	return true;
+}
+
+void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& FocusLocation,
+	TConstArrayView<FVector> OrderedPoints)
 {
 	EndPatrolStop();
+	bSecuritySearch = !OrderedPoints.IsEmpty();
 	const EStealthAIState PreviousState = AIState;
+	bVisualSuspicion = false;
 	bSupporting = false;
 	if (NewState == EStealthAIState::Patrol || NewState == EStealthAIState::Chase) { bInvestigatingBody = false; }
 	CancelBurst();
 	if (NewState == EStealthAIState::Chase)
 	{
+		if (PreviousState != EStealthAIState::Chase)
+		{
+			if (auto* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>()) { Mission->RecordChaseStart(); }
+		}
 		HidingTarget.Reset();
 		HidingCheckTime = -1.f;
 		bSearchingForPlayer = true;
@@ -349,7 +378,15 @@ void AStealthAIController::SetAIState(EStealthAIState NewState, const FVector& F
 	case EStealthAIState::Search:
 		SearchOrigin = FocusLocation;
 		ControlledNPC->GetCharacterMovement()->MaxWalkSpeed = ControlledNPC->InvestigateSpeed;
-		BuildSearchPoints();
+		if (bSecuritySearch)
+		{
+			// A new observation can interrupt via the usual state transitions.
+			// Never add radial offsets or locker guesses to a facility order.
+			SearchPoints.Reset(OrderedPoints.Num());
+			SearchPoints.Append(OrderedPoints.GetData(), OrderedPoints.Num());
+			SearchPointIndex = SearchPointsVisited = 0;
+		}
+		else { BuildSearchPoints(); }
 		MoveToSearchPoint();
 		break;
 	case EStealthAIState::Chase:
@@ -559,9 +596,11 @@ void AStealthAIController::UpdateSearch(float DeltaSeconds)
 	SearchPointTime += DeltaSeconds;
 	if (bSearchLooking)
 	{
-		const float Sweep = FMath::Sin(SearchPointTime / SearchLookDuration * 2.0f * PI) * 65.0f;
+		// In an ordered room sweep, allow a full turn before leaving each post.
+		const float LookTime = bSecuritySearch ? FMath::Max(2.25f, SearchLookDuration) : SearchLookDuration;
+		const float Sweep = FMath::Sin(SearchPointTime / LookTime * 2.0f * PI) * 65.0f;
 		SetFocalPoint(ControlledNPC->GetActorLocation() + FRotator(0, LookBaseYaw + Sweep, 0).Vector() * 500.0f);
-		if (SearchPointTime >= SearchLookDuration)
+		if (SearchPointTime >= LookTime)
 		{
 			if (++SearchPointIndex >= SearchPoints.Num()) { SetAIState(EStealthAIState::Patrol); }
 			else { MoveToSearchPoint(); }
@@ -615,6 +654,7 @@ void AStealthAIController::StopForDeath()
 	HidingCheckTime = -1.f;
 	EndPatrolStop();
 	bStoppedForDeath = true;
+	bSecuritySearch = false;
 	bPlayerVisible = false;
 	StopMovement();
 	ClearFocus(EAIFocusPriority::Gameplay);

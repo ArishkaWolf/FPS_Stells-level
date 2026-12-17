@@ -81,6 +81,104 @@ namespace
 	constexpr auto TestFlags = EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthEpisodesTest, "FPS_Shooter.Mission.Statistics.Episodes", TestFlags)
+bool FStealthEpisodesTest::RunTest(const FString& Parameters)
+{
+	FStealthTestWorld Scene;
+	Scene.LeaveStaging();
+	const auto& Stats = Scene.Mission->GetMissionStats();
+	TArray<AStealthAIController*> Observers;
+	for (float Y : {-100.f, 100.f})
+	{
+		auto* Guard = Scene.Spawn<ASoundHearingNPC>({300, Y, 200});
+		Guard->FireDamage = 0.f;
+		Guard->GetCharacterMovement()->DisableMovement();
+		Observers.Add(CastChecked<AStealthAIController>(Guard->GetController()));
+	}
+	auto Observe = [&](float Seconds)
+	{
+		for (auto* AI : Observers) { AI->Tick(Seconds); }
+	};
+	Observe(.25f);
+	Observe(.02f);
+	for (auto* AI : Observers) { TestTrue(TEXT("Both suspect the player"), AI->HasVisualSuspicion()); }
+	TestEqual(TEXT("One overlapping suspicion"), Stats.VisualSuspicions, 1);
+	TestEqual(TEXT("No chase yet"), Stats.DetectionEpisodes, 0);
+	Observe(2.f);
+	Observe(.02f);
+	for (auto* AI : Observers) { TestEqual(TEXT("Both chase"), AI->GetAIState(), EStealthAIState::Chase); }
+	TestEqual(TEXT("Two observers, one chase"), Stats.DetectionEpisodes, 1);
+	Observers[0]->ReactToDamage(Scene.Player);
+	TestEqual(TEXT("Damage during pursuit is not another chase"), Stats.DetectionEpisodes, 1);
+	Scene.Player->SetActorLocation({5000, 0, 200});
+	Observe(2.5f);
+	TestEqual(TEXT("Lost sight"), Observers[0]->GetAIState(), EStealthAIState::Search);
+	Scene.Player->SetActorLocation({800, 0, 200});
+	Observe(2.f);
+	TestEqual(TEXT("Reacquired during search"), Observers[0]->GetAIState(), EStealthAIState::Chase);
+	TestEqual(TEXT("Still the same episode"), Stats.DetectionEpisodes, 1);
+	Scene.Player->SetActorLocation({5000, 0, 200});
+	Observe(2.5f);
+	Observe(15.f);
+	TestFalse(TEXT("All pursuit has ended"), Scene.Mission->IsPlayerPursued());
+	Scene.Player->SetActorLocation({800, 0, 200});
+	Observe(2.f);
+	TestEqual(TEXT("New chase counts again"), Stats.DetectionEpisodes, 2);
+	Scene.Player->SetActorLocation({5000, 0, 200});
+	Observe(2.5f);
+	Observe(15.f);
+	Scene.Mission->CollectObjective(Scene.Player);
+	TestTrue(TEXT("No limit on chases"), Scene.Mission->TryCompleteMission(Scene.Player));
+	TestEqual(TEXT("Repeated detections"), Scene.Mission->GetMissionRating(), EStealthRating::Mixed);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthQuietTest, "FPS_Shooter.Mission.Statistics.Quiet", TestFlags)
+bool FStealthQuietTest::RunTest(const FString& Parameters)
+{
+	FStealthTestWorld Scene;
+	Scene.LeaveStaging();
+	auto* Guard = Scene.Spawn<ASoundHearingNPC>({1300, 0, 200});
+	auto* AI = CastChecked<AStealthAIController>(Guard->GetController());
+	const auto& Stats = Scene.Mission->GetMissionStats();
+	Guard->HearingComponent->HearSoundAtLocation({1800, 0, 200}, .06f);
+	AI->Tick(.02f);
+	TestEqual(TEXT("Soft sound creates suspicion"), AI->GetAIState(), EStealthAIState::Suspicious);
+	TestEqual(TEXT("Noise does not count"), Stats.VisualSuspicions, 0);
+	Scene.Player->SetActorLocation({1800, 0, 200});
+	AI->Tick(.25f);
+	TestEqual(TEXT("Sight counts even in Suspicious"), Stats.VisualSuspicions, 1);
+	TestEqual(TEXT("No confirmation"), Stats.DetectionEpisodes, 0);
+	TestEqual(TEXT("No premature rating"), Scene.Mission->GetMissionRating(), EStealthRating::Unrated);
+	Scene.Mission->CollectObjective(Scene.Player);
+	TestTrue(TEXT("Suspicion allows extraction"), Scene.Mission->TryCompleteMission(Scene.Player));
+	TestEqual(TEXT("Unconfirmed suspicion"), Scene.Mission->GetMissionRating(), EStealthRating::QuietInfiltration);
+	const float EndTime = Stats.ElapsedSeconds;
+	Scene.Mission->Tick(10.f);
+	Scene.Mission->RecordDecoyUsed(Scene.Player);
+	Scene.Mission->RecordGuardNeutralized();
+	TestTrue(TEXT("Result freezes time and stats"), EndTime > 0 && Stats.ElapsedSeconds == EndTime
+		&& Stats.DecoysUsed == 0 && Stats.GuardsNeutralized == 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthDamageStatsTest, "FPS_Shooter.Mission.Statistics.Damage", TestFlags)
+bool FStealthDamageStatsTest::RunTest(const FString& Parameters)
+{
+	FStealthTestWorld Scene;
+	const auto& Stats = Scene.Mission->GetMissionStats();
+	UGameplayStatics::ApplyDamage(Scene.Player, 30, nullptr, nullptr, UDamageType::StaticClass());
+	TestEqual(TEXT("Protection prevents recorded damage"), Stats.DamageTaken, 0.f);
+	Scene.LeaveStaging();
+	UGameplayStatics::ApplyDamage(Scene.Player, 14.5f, nullptr, nullptr, UDamageType::StaticClass());
+	TestEqual(TEXT("Fractional health loss"), Stats.DamageTaken, 14.5f);
+	TestEqual(TEXT("Damage alone does not confirm pursuit"), Stats.DetectionEpisodes, 0);
+	Scene.Mission->CollectObjective(Scene.Player);
+	TestTrue(TEXT("Can extract injured"), Scene.Mission->TryCompleteMission(Scene.Player));
+	TestEqual(TEXT("Damage without pursuit"), Scene.Mission->GetMissionRating(), EStealthRating::QuietInfiltration);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthStagingTest, "FPS_Shooter.Mission.SafeStartAndHealth", TestFlags)
 bool FStealthStagingTest::RunTest(const FString& Parameters)
 {
@@ -149,6 +247,7 @@ bool FStealthPursuitTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Search expires and patrol resumes"), AI->GetAIState(), EStealthAIState::Patrol);
 	TestFalse(TEXT("Player can evade pursuit"), Scene.Mission->IsPlayerPursued());
 	TestTrue(TEXT("Extraction succeeds after escape"), Scene.Mission->TryCompleteMission(Scene.Player));
+	TestEqual(TEXT("One escaped pursuit"), Scene.Mission->GetMissionRating(), EStealthRating::UnseenEscape);
 	return true;
 }
 
@@ -231,6 +330,10 @@ bool FStealthHearingTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Unreachable sound investigation times out"), AI->GetAIState(), EStealthAIState::Search);
 	AI->Tick(7.1f);
 	TestEqual(TEXT("Guard eventually returns to patrol"), AI->GetAIState(), EStealthAIState::Patrol);
+	Scene.Mission->RecordDecoyUsed(Scene.Player);
+	Scene.Mission->CollectObjective(Scene.Player);
+	TestTrue(TEXT("Extraction after a distraction"), Scene.Mission->TryCompleteMission(Scene.Player));
+	TestEqual(TEXT("Sound and decoys preserve Ghost"), Scene.Mission->GetMissionRating(), EStealthRating::Ghost);
 	return true;
 }
 
@@ -290,6 +393,10 @@ public:
 		Test->TestEqual(TEXT("Reload restores magazine"), Player->GetAmmoInMagazine(), 30);
 		Test->TestEqual(TEXT("Reload restores reserve ammo"), Player->GetReserveAmmo(), 90);
 		Test->TestEqual(TEXT("Reload restores distractions"), Player->GetNoiseMakerCount(), 3);
+		const auto& Fresh = Mission->GetMissionStats();
+		Test->TestTrue(TEXT("Reload clears the previous attempt"), Fresh.VisualSuspicions == 0
+			&& Fresh.DetectionEpisodes == 0 && Fresh.GuardsNeutralized == 0 && Fresh.DamageTaken == 0.f
+			&& Fresh.DecoysUsed == 0 && Mission->GetMissionRating() == EStealthRating::Unrated);
 		Test->TestFalse(TEXT("Reload resets intel"), Mission->HasObjective());
 		Test->TestFalse(TEXT("Reload clears the keycard"), Mission->HasKeycard());
 		AStealthKeycard* Spare = nullptr;
@@ -380,6 +487,7 @@ public:
 			Test->TestEqual(TEXT("Reload input fills magazine"), Player->GetAmmoInMagazine(), 30);
 			Test->TestEqual(TEXT("Reload consumes reserve ammo"), Player->GetReserveAmmo(), 89);
 			PressAndRelease(EKeys::Q);
+			Test->TestEqual(TEXT("A thrown decoy counts once"), Mission->GetMissionStats().DecoysUsed, 1);
 			Test->TestEqual(TEXT("Distraction input throws a noise maker"), Player->GetNoiseMakerCount(), 2);
 			PC->InputKey(FInputKeyParams(EKeys::RightMouseButton, IE_Pressed, 1.0));
 			PC->PlayerTick(0.016f);

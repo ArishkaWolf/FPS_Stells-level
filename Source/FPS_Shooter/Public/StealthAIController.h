@@ -45,6 +45,7 @@ public:
 	UFUNCTION(BlueprintPure, Category="Stealth AI")
 	EStealthAIState GetAIState() const { return AIState; }
 	bool IsPlayerVisible() const { return bPlayerVisible; }
+	bool HasVisualSuspicion() const { return bVisualSuspicion && !bStoppedForDeath; }
 
 	UFUNCTION(BlueprintPure, Category="Stealth AI")
 	float GetDetectionLevel() const { return DetectionLevel; }
@@ -57,6 +58,9 @@ public:
 
 	void ReactToDamage(AActor* DamageSource);
 	void InvestigateLocation(const FVector& Location);
+	bool CanTakeSecurityOrder() const;
+	bool StartSecuritySearch(TConstArrayView<FVector> Points);
+	bool IsSecuritySearch() const { return bSecuritySearch; }
 	void StopForDeath();
 	FVector GetInvestigationLocation() const { return SearchOrigin; }
 	FVector GetLastKnownPlayerLocation() const { return LastKnownPlayerLocation; }
@@ -213,9 +217,11 @@ private:
 	bool UpdateHidingInspection(float DeltaSeconds);
 	bool bStoppedForDeath = false;
 	bool bPlayerVisible = false;
+	bool bVisualSuspicion = false;
 	bool bHasSoundFocus = false;
 	FNPCHearingStimulus SoundFocus;
 	TArray<FVector> SearchPoints;
+	bool bSecuritySearch = false;
 	int32 SearchPointIndex = 0;
 	int32 SearchPointsVisited = 0;
 	bool bSearchLooking = false;
@@ -228,7 +234,8 @@ private:
 	void UpdateSight(float DeltaSeconds);
 	void UpdateHearing(float DeltaSeconds);
 	void UpdateState(float DeltaSeconds);
-	void SetAIState(EStealthAIState NewState, const FVector& FocusLocation = FVector::ZeroVector);
+	void SetAIState(EStealthAIState NewState, const FVector& FocusLocation = FVector::ZeroVector,
+		TConstArrayView<FVector> OrderedPoints = {});
 	void MoveToCurrentPatrolPoint();
 	void UpdatePatrol(float DeltaSeconds);
 	void EndPatrolStop();

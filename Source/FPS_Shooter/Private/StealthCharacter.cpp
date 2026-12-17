@@ -565,6 +565,7 @@ void AStealthCharacter::ThrowNoiseMaker()
 	{
 		NoiseMaker->CollisionComponent->SetPhysicsLinearVelocity(Direction * NoiseMakerThrowSpeed + GetVelocity());
 		--NoiseMakerCount;
+		if (auto* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>()) { Mission->RecordDecoyUsed(this); }
 	}
 }
 
@@ -676,6 +677,7 @@ float AStealthCharacter::TakeDamage(float DamageAmount, FDamageEvent const& Dama
 		Super::TakeDamage(DamageAmount, DamageEvent, EventInstigator, DamageCauser), 0.0f, CurrentHealth);
 	if (AppliedDamage <= 0.0f) { return 0.0f; }
 	CancelHealing();
+	if (auto* Mission = GetWorld()->GetAuthGameMode<AStealthGameMode>()) { Mission->RecordPlayerDamage(this, AppliedDamage); }
 	CurrentHealth -= AppliedDamage;
 	HitFeedback = FMath::Max(HitFeedback, FMath::GetMappedRangeValueClamped(
 		FVector2D(1.0f, 35.0f), FVector2D(0.35f, 1.0f), AppliedDamage));

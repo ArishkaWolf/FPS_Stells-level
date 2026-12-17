@@ -69,10 +69,22 @@ public:
 		{
 			Test.TestEqual(TEXT("Click restarts a live mission"), Mission->GetMissionState(), EStealthMissionState::Playing);
 			Test.TestEqual(TEXT("Restart restores health"), Player->GetHealth(), 100.0f);
+			Test.TestEqual(TEXT("Restart clears damage"), Mission->GetMissionStats().DamageTaken, 0.f);
+			Test.TestEqual(TEXT("Restart clears chases"), Mission->GetMissionStats().DetectionEpisodes, 0);
+			Test.TestTrue(TEXT("Clock belongs to the new attempt"), Mission->GetMissionTime() <= World->GetTimeSeconds() + .1f);
 			for (TActorIterator<AStealthExitZone> It(World); It; ++It)
 			{
 				Player->SetActorLocation(It->GetActorLocation());
 				Mission->Tick(0.01f);
+				if (bMixed)
+				{
+					for (TActorIterator<ASoundHearingNPC> Guard(World); Guard; ++Guard)
+					{
+						UGameplayStatics::ApplyDamage(*Guard, 1000.f, PC, Player, UDamageType::StaticClass());
+						break;
+					}
+					UGameplayStatics::ApplyDamage(Player, 14.5f, nullptr, nullptr, UDamageType::StaticClass());
+				}
 				Mission->CollectObjective(Player);
 				Mission->UploadData(Player);
 				Mission->CollectKeycard(Player);
@@ -82,7 +94,9 @@ public:
 			}
 			Test.TestEqual(TEXT("Victory shows the mission result"), Mission->GetMissionState(), EStealthMissionState::Won);
 			Stage = 4;
-			ResolutionIndex = 1;
+			Test.TestEqual(TEXT("Rating after restart"), Mission->GetMissionRating(),
+				bMixed ? EStealthRating::Mixed : EStealthRating::Ghost);
+			ResolutionIndex = 0;
 			ReadyAt = Now + 0.25;
 			return false;
 		}
@@ -118,6 +132,10 @@ public:
 		{
 			UGameplayStatics::ApplyDamage(Player, 1000, nullptr, nullptr, UDamageType::StaticClass());
 			Test.TestEqual(TEXT("Defeat shows the mission result"), Mission->GetMissionState(), EStealthMissionState::Lost);
+			Test.TestEqual(TEXT("Defeat has no completion rating"), Mission->GetMissionRating(), EStealthRating::Unrated);
+			Test.TestEqual(TEXT("Damage excludes overkill"), Mission->GetMissionStats().DamageTaken, 100.f);
+			Test.TestEqual(TEXT("Only one confirmed chase"), Mission->GetMissionStats().DetectionEpisodes, 1);
+			Test.TestEqual(TEXT("Noise reactions are not visual suspicions"), Mission->GetMissionStats().VisualSuspicions, 0);
 		}
 		else if (Stage == 2 && !Mission->IsMissionResultReady())
 		{
@@ -126,15 +144,16 @@ public:
 		else
 		{
 			const double Scale = FMath::Min(Size.X / 960.0, Size.Y / 540.0);
-			const FVector2D ButtonCenter(Size.X * 0.5, Size.Y * 0.5 + 53.5 * Scale);
+			const FVector2D ButtonCenter(Size.X * 0.5, Size.Y * 0.5 + 119.5 * Scale);
 			const FHUDHitBox* Button = HUD->GetHitBoxWithName(RestartBox);
 			Test.TestTrue(TEXT("Restart hit box is under its visible center"), Button && Button->Contains(ButtonCenter));
 			if (Stage == 4)
 			{
-				Capture(TEXT("Victory"), Size);
-				Stage = 5;
+				Capture(bMixed ? TEXT("Mixed") : TEXT("Victory"), Size);
+				if (ResolutionIndex + 1 < UE_ARRAY_COUNT(Resolutions)) { ++ResolutionIndex; }
+				else { Stage = 5; }
 			}
-			else if (Stage == 5)
+			else if (Stage == 5 && bMixed)
 			{
 				Viewport->SetFixedViewportSize(0, 0);
 				return true;
@@ -151,6 +170,7 @@ public:
 			}
 			else
 			{
+				bMixed = Stage == 5;
 				PreviousWorld = World;
 				Test.TestTrue(TEXT("A click in the button dispatches restart"),
 					HUD->UpdateAndDispatchHitBoxClickEvents(ButtonCenter, IE_Pressed));
@@ -217,6 +237,7 @@ private:
 	int32 Stage = 0, ResolutionIndex = 0;
 	double Started = FPlatformTime::Seconds(), ReadyAt = 0;
 	bool bCapturedResult = false;
+	bool bMixed = false;
 };
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FStealthHUDViewportTest, "FPS_Shooter.UI.ResponsiveHUDPIE",
