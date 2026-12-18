@@ -29,10 +29,16 @@ namespace
 				bHealing = Player->IsHealing();
 				if (bHealing) { Heal = Player->GetHealingProgress(); }
 				HealWeight = FMath::FInterpTo(HealWeight, bHealing ? 1.0f : 0.0f, DeltaSeconds, 18.0f);
-				if (bReloading) { Reload = Player->GetReloadProgress(); }
+				if (bReloading)
+				{
+					// Keep the last contact point while blending out a cancelled reload.
+					Reload = Player->GetReloadProgress();
+					MagazineGrip = Player->GetMagazineGripLocation();
+				}
 				ReloadWeight = FMath::FInterpTo(ReloadWeight, bReloading ? 1.0f : 0.0f, DeltaSeconds, 14.0f);
-				WeaponToArms = Player->GetWeaponToArmsTransform();
-				MagazineGrip = Player->GetMagazineGripLocation();
+				WeaponInHand = Player->GetWeaponInHand();
+				RestGrip = Player->GetRestGrip();
+				ArmsInView = Instance->GetSkelMeshComponent()->GetRelativeTransform();
 				Foregrip = Player->GetForegripLocation();
 				const float Speed = Player->GetVelocity().Size2D();
 				const float MoveWeight = FMath::Clamp(Speed / 180.0f, 0.0f, 1.0f);
@@ -67,9 +73,9 @@ namespace
 				Fire->GetAnimationPose(FireData, FAnimExtractContext(static_cast<double>(ShotAge), false));
 				const float FireWeight = FMath::Clamp(ShotAge / 0.025f, 0.0f, 1.0f)
 					* FMath::Clamp((Fire->GetPlayLength() - ShotAge) / 0.09f, 0.0f, 1.0f);
-				FAnimationRuntime::BlendTwoPosesTogether(OutputData, FireData, 1.0f - FireWeight, OutputData);
+				FAnimationRuntime::BlendTwoPosesTogether(OutputData, FireData, 1.0f - .32f * FireWeight, OutputData);
 			}
-			AnimateSupportHand(Output);
+			SolveArms(Output);
 			Output.Pose.NormalizeRotations();
 			return true;
 		}
@@ -89,87 +95,84 @@ namespace
 		float HealWeight = 0.0f;
 		bool bReloading = false;
 		bool bHealing = false;
-		FTransform WeaponToArms;
-		FVector MagazineGrip;
+		FTransform WeaponInHand;
+		FTransform RestGrip;
+		FTransform ArmsInView;
+		FVector MagazineGrip = FVector::ZeroVector;
 		FVector Foregrip;
 
-		void AnimateSupportHand(FPoseContext& Output) const
+		void SolveArms(FPoseContext& Output) const
 		{
 			const FBoneContainer& Bones = Output.Pose.GetBoneContainer();
-			const auto BoneIndex = [&Bones](FName Name)
+			const auto Index = [&Bones](FName Name)
 			{
 				return Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Bones.GetReferenceSkeleton().FindBoneIndex(Name)));
 			};
-			const FCompactPoseBoneIndex UpperIndex = BoneIndex(TEXT("upperarm_l"));
-			const FCompactPoseBoneIndex LowerIndex = BoneIndex(TEXT("lowerarm_l"));
-			const FCompactPoseBoneIndex HandIndex = BoneIndex(TEXT("hand_l"));
-			const FCompactPoseBoneIndex RightIndex = BoneIndex(TEXT("hand_r"));
-			if (UpperIndex == INDEX_NONE || LowerIndex == INDEX_NONE || HandIndex == INDEX_NONE || RightIndex == INDEX_NONE)
+			const auto Spine = Index(TEXT("spine_05"));
+			const auto Left = Index(TEXT("hand_l")), Right = Index(TEXT("hand_r"));
+			const auto LUpper = Index(TEXT("upperarm_l")), RUpper = Index(TEXT("upperarm_r"));
+			const auto LLower = Index(TEXT("lowerarm_l")), RLower = Index(TEXT("lowerarm_r"));
+			if (Spine == INDEX_NONE || Left == INDEX_NONE || Right == INDEX_NONE || LUpper == INDEX_NONE ||
+				RUpper == INDEX_NONE || LLower == INDEX_NONE || RLower == INDEX_NONE) { return; }
+
+			FCSPose<FCompactPose> Pose;
+			Pose.InitPose(Output.Pose);
+			// Use this frame's grip for both arms. Never chase last frame's animated socket.
+			const FTransform RawRight = Pose.GetComponentSpaceTransform(Right);
+			FTransform Grip;
+			Grip.Blend(RawRight, RestGrip, FMath::Max3(Aim, ReloadWeight, HealWeight));
+			const FTransform Rifle = WeaponInHand * Grip;
+			const FVector Support = Rifle.TransformPosition(Foregrip);
+			const FVector Side = Rifle.GetUnitAxis(EAxis::X);
+			const float Contact = FMath::SmoothStep(.03f, .20f, Reload)
+				* (1.f - FMath::SmoothStep(.78f, .98f, Reload)) * ReloadWeight;
+			const double Arc = FMath::Sin(PI * Contact);
+			FVector Target = FMath::Lerp(Support, Rifle.TransformPosition(MagazineGrip), Contact)
+				+ Rifle.TransformVectorNoScale(FVector(5, 0, -6)) * Arc;
+			const float Treatment = HealWeight * FMath::SmoothStep(0.f, .23f, Heal)
+				* (1.f - FMath::SmoothStep(.75f, 1.f, Heal));
+			const float Apply = FMath::SmoothStep(.24f, .45f, Heal) * (1.f - FMath::SmoothStep(.66f, .85f, Heal));
+			const FVector Pouch = FMath::Lerp(FVector(34, -14, -32), FVector(46, -12, -18), Apply);
+			Target = FMath::Lerp(Target, ArmsInView.InverseTransformPosition(Pouch), Treatment);
+			const FQuat WristTurn(Side, FMath::DegreesToRadians(9.f) * Contact);
+			FQuat Wrist = WristTurn * Pose.GetComponentSpaceTransform(Left).GetRotation();
+			if (Treatment > KINDA_SMALL_NUMBER)
 			{
-				return;
+				// Face the palm into the frame independently of the lowered rifle.
+				const FVector Reach = ArmsInView.InverseTransformVectorNoScale(FVector(.78, .43, .46).GetSafeNormal());
+				const FQuat Turn = FQuat::FindBetweenNormals(Wrist.GetAxisX(), Reach);
+				Wrist = FQuat::Slerp(FQuat::Identity, Turn, Treatment) * Wrist;
 			}
-			FCSPose<FCompactPose> ComponentPose;
-			ComponentPose.InitPose(Output.Pose);
-			// Keep the shoulders below the view while the right hand maintains its grip.
-			const FCompactPoseBoneIndex SpineIndex = BoneIndex(TEXT("spine_05"));
-			const FTransform RightHandTarget = ComponentPose.GetComponentSpaceTransform(RightIndex);
-			const FCompactPoseBoneIndex RightUpperIndex = BoneIndex(TEXT("upperarm_r"));
-			const FCompactPoseBoneIndex RightLowerIndex = BoneIndex(TEXT("lowerarm_r"));
-			const float ReloadClearance = ReloadWeight * FMath::SmoothStep(0.02f, 0.18f, Reload)
-				* (1.0f - FMath::SmoothStep(0.80f, 1.0f, Reload));
-			const float Treatment = HealWeight * FMath::SmoothStep(0.0f, 0.23f, Heal)
-				* (1.0f - FMath::SmoothStep(0.75f, 1.0f, Heal));
-			const float ShoulderDrop = FMath::Max3(12.0f * Aim, 27.0f * ReloadClearance, 23.0f * Treatment);
-			if (ShoulderDrop > KINDA_SMALL_NUMBER && SpineIndex != INDEX_NONE && RightUpperIndex != INDEX_NONE && RightLowerIndex != INDEX_NONE)
+
+			// The rifle can roll and lift independently of the shoulders. Keep both sleeve
+			// openings below the camera frustum, including midway between hip and ADS.
+			FTransform Chest = Pose.GetComponentSpaceTransform(Spine);
+			Chest.SetLocation(ArmsInView.InverseTransformPosition(FVector(3, -9, -27)));
+			Chest.SetRotation(ArmsInView.GetRotation().Inverse() * Chest.GetRotation());
+			const FBoneTransform ChestBone(Spine, Chest);
+			Pose.LocalBlendCSBoneTransforms(MakeArrayView(&ChestBone, 1), 1.f);
+			FCSPose<FCompactPose>::ConvertComponentPosesToLocalPoses(Pose, Output.Pose);
+			Pose.InitPose(Output.Pose);
+
+			TArray<FBoneTransform, TInlineAllocator<6>> Solved;
+			const auto Solve = [&](FCompactPoseBoneIndex UpperIndex, FCompactPoseBoneIndex LowerIndex,
+				FCompactPoseBoneIndex HandIndex, const FVector& Goal, const FQuat& Rotation, double Sign)
 			{
-				FTransform Spine = ComponentPose.GetComponentSpaceTransform(SpineIndex);
-				Spine.AddToTranslation(FVector(8.0f * ReloadClearance + 13.0f * Treatment, 0, -ShoulderDrop));
-				TArray<FBoneTransform> SpineTransform;
-				SpineTransform.Emplace(SpineIndex, Spine);
-				ComponentPose.LocalBlendCSBoneTransforms(SpineTransform, 1.0f);
-				FCSPose<FCompactPose>::ConvertComponentPosesToLocalPoses(ComponentPose, Output.Pose);
-				ComponentPose.InitPose(Output.Pose);
-				FTransform RightUpper = ComponentPose.GetComponentSpaceTransform(RightUpperIndex);
-				FTransform RightLower = ComponentPose.GetComponentSpaceTransform(RightLowerIndex);
-				FTransform RightHand = ComponentPose.GetComponentSpaceTransform(RightIndex);
-				AnimationCore::SolveTwoBoneIK(RightUpper, RightLower, RightHand,
-					RightUpper.GetLocation() + FVector(-15, 55, -25), RightHandTarget.GetLocation(), false, 1.0, 1.0);
-				RightHand.SetRotation(RightHandTarget.GetRotation());
-				TArray<FBoneTransform> RightTransforms;
-				RightTransforms.Emplace(RightUpperIndex, RightUpper);
-				RightTransforms.Emplace(RightLowerIndex, RightLower);
-				RightTransforms.Emplace(RightIndex, RightHand);
-				ComponentPose.LocalBlendCSBoneTransforms(RightTransforms, 1.0f);
-			}
-			ComponentPose.InitPose(Output.Pose);
-			FTransform Upper = ComponentPose.GetComponentSpaceTransform(UpperIndex);
-			FTransform Lower = ComponentPose.GetComponentSpaceTransform(LowerIndex);
-			FTransform Hand = ComponentPose.GetComponentSpaceTransform(HandIndex);
-			const FTransform Weapon = WeaponToArms;
-			const FVector Support = Weapon.TransformPosition(Foregrip);
-			const FVector Magazine = Weapon.TransformPosition(MagazineGrip);
-			const float MagazineContact = FMath::SmoothStep(0.03f, 0.20f, Reload)
-				* (1.0f - FMath::SmoothStep(0.74f, 0.98f, Reload)) * ReloadWeight;
-			const FVector Side = Weapon.TransformVectorNoScale(FVector::XAxisVector);
-			FVector Target = FMath::Lerp(Support, Magazine, MagazineContact)
-				+ Side * (FMath::Sin(PI * MagazineContact) * 5.0f);
-			// Reach down for the pouch, bring it toward the body, then return to the foregrip.
-			const float Apply = FMath::SmoothStep(0.24f, 0.45f, Heal) * (1.0f - FMath::SmoothStep(0.66f, 0.85f, Heal));
-			const FVector PouchReach = Support + FVector(-4, -16, -19);
-			const FVector PouchApply = Support + FVector(12, -19, 14);
-			Target = FMath::Lerp(Target, FMath::Lerp(PouchReach, PouchApply, Apply), Treatment);
-			const FVector ElbowTarget = Upper.GetLocation() + FMath::Lerp(FVector(-15, -55, -25), FVector(2, -42, -50), Treatment);
-			const FQuat WristTurn(Side, FMath::DegreesToRadians(18.0f) * MagazineContact);
-			const FQuat TreatmentTurn(FVector::ForwardVector, FMath::DegreesToRadians(-18.0f) * Treatment);
-			const FQuat SupportRotation = Hand.GetRotation();
-			AnimationCore::SolveTwoBoneIK(Upper, Lower, Hand, ElbowTarget, Target, false, 1.0, 1.0);
-			Hand.SetRotation(TreatmentTurn * WristTurn * SupportRotation);
-			TArray<FBoneTransform> Transforms;
-			Transforms.Emplace(UpperIndex, Upper);
-			Transforms.Emplace(LowerIndex, Lower);
-			Transforms.Emplace(HandIndex, Hand);
-			ComponentPose.LocalBlendCSBoneTransforms(Transforms, 1.0f);
-			FCSPose<FCompactPose>::ConvertComponentPosesToLocalPoses(ComponentPose, Output.Pose);
+				FTransform Upper = Pose.GetComponentSpaceTransform(UpperIndex);
+				FTransform Lower = Pose.GetComponentSpaceTransform(LowerIndex);
+				FTransform Hand = Pose.GetComponentSpaceTransform(HandIndex);
+				const FVector Pole = Upper.GetLocation() + ArmsInView.InverseTransformVectorNoScale(FVector(-8, Sign * 32, -52));
+				AnimationCore::SolveTwoBoneIK(Upper, Lower, Hand, Pole, Goal, false, 1., 1.);
+				Hand.SetRotation(Rotation);
+				Solved.Emplace(UpperIndex, Upper);
+				Solved.Emplace(LowerIndex, Lower);
+				Solved.Emplace(HandIndex, Hand);
+			};
+			Solve(LUpper, LLower, Left, Target, Wrist, -1.);
+			Solve(RUpper, RLower, Right, Grip.GetLocation(), Grip.GetRotation(), 1.);
+			Solved.Sort([](const FBoneTransform& A, const FBoneTransform& B) { return A.BoneIndex < B.BoneIndex; });
+			Pose.LocalBlendCSBoneTransforms(Solved, 1.f);
+			FCSPose<FCompactPose>::ConvertComponentPosesToLocalPoses(Pose, Output.Pose);
 		}
 	};
 }

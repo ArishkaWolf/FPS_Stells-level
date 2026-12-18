@@ -2,6 +2,10 @@
 
 #include "Misc/AutomationTest.h"
 #include "Camera/CameraComponent.h"
+#include "Engine/GameViewportClient.h"
+#include "ImageUtils.h"
+#include "Misc/FileHelper.h"
+#include "Slate/SceneViewport.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "EngineUtils.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -41,7 +45,6 @@ public:
 			Test->AddError(FString::Printf(TEXT("Character PIE stage %d timed out"), Stage));
 			return true;
 		}
-		if (World->GetTimeSeconds() - StageStarted < Delay) { return false; }
 		AStealthGameMode* Mission = World->GetAuthGameMode<AStealthGameMode>();
 		UCameraComponent* Camera = Player->FindComponentByClass<UCameraComponent>();
 		USkeletalMeshComponent* Arms = nullptr;
@@ -62,10 +65,47 @@ public:
 		{
 			Key(InKey, true); PC->PlayerTick(0.016f); Key(InKey, false); PC->PlayerTick(0.016f);
 		};
+		if (Stage > 0 && Stage <= 11)
+		{
+			const FTransform InView = Camera->GetComponentTransform().Inverse();
+			for (FName Bone : {TEXT("upperarm_l"), TEXT("upperarm_r"), TEXT("lowerarm_l"), TEXT("lowerarm_r")})
+			{
+				const FVector Joint = InView.TransformPosition(Arms->GetSocketLocation(Bone));
+				// Include a sleeve radius when testing against the lower edge of the image.
+				HighestSleeve = FMath::Max(HighestSleeve, Joint.Z + 8. + FMath::Max(0., Joint.X) * .32);
+			}
+			const FVector Palm = Weapon->GetComponentTransform().InverseTransformPosition(Arms->GetSocketLocation(TEXT("hand_l")));
+			const float Reload = Player->GetReloadProgress();
+			if (Reload > .26f && Reload < .72f)
+			{
+				MagazineError = FMath::Max(MagazineError, FVector::Dist(Palm, Player->GetMagazineGripLocation()));
+				++ContactFrames;
+			}
+			if (Stage == 3 && World->GetTimeSeconds() - StageStarted > .11f && !bAimedShot)
+			{
+				Tap(EKeys::LeftMouseButton);
+				bAimedShot = true;
+			}
+			if (Stage == 10 && Reload > 0 && PhaseIndex < UE_ARRAY_COUNT(Phases) && Reload >= Phases[PhaseIndex])
+			{
+				Capture(*World, FString::Printf(TEXT("Magazine-%d"), ++PhaseIndex));
+			}
+			if (Player->GetAimAlpha() > .99f && !Player->IsReloading())
+			{
+				const FVector Sight = InView.TransformPosition(Weapon->GetComponentTransform().TransformPosition(Player->GetIronSightLocation()));
+				SightError = FMath::Max(SightError, FMath::Sqrt(Sight.Y * Sight.Y + Sight.Z * Sight.Z));
+				if (Player->GetArmsState() == EStealthArmsState::Fire)
+				{
+					if (++AimedFireFrames == 3) { Capture(*World, TEXT("AimFire")); }
+				}
+			}
+		}
+		if (World->GetTimeSeconds() - StageStarted < Delay) { return false; }
 		Delay = 0.35f;
 		switch (Stage)
 		{
 		case 0:
+			Resize(*World, 1280, 720);
 			for (TActorIterator<ASoundHearingNPC> It(World); It; ++It)
 			{
 				It->GetCharacterMovement()->DisableMovement();
@@ -86,9 +126,9 @@ public:
 			Test->TestTrue(TEXT("Rifle bore faces the camera aim direction"), FVector::DotProduct(
 				Weapon->GetComponentQuat().RotateVector(FVector::YAxisVector), Camera->GetForwardVector()) > 0.98f);
 			Test->TestTrue(TEXT("Rifle grip is held near the right hand"), FVector::Dist(Weapon->GetSocketLocation(TEXT("Grip_Bone")), Arms->GetSocketLocation(TEXT("hand_r"))) < 20.0f);
-			Capture(TEXT("Hip"));
 			break;
 		case 1:
+			Capture(*World, TEXT("Hip"));
 			Test->TestEqual(TEXT("Stationary arms idle"), Player->GetArmsState(), EStealthArmsState::Idle);
 			Test->TestTrue(TEXT("Left hand supports the rifle foregrip"), FVector::Dist(Arms->GetSocketLocation(TEXT("hand_l")),
 				Weapon->GetComponentTransform().TransformPosition(Player->GetForegripLocation())) < 3.0f);
@@ -102,7 +142,7 @@ public:
 			Test->TestTrue(TEXT("ADS smoothly approaches configured FOV"), Camera->FieldOfView < 66.0f && Camera->FieldOfView >= 65.0f);
 			Test->TestTrue(TEXT("ADS aligns sights with screen centre"), FMath::Abs(Sight.Y) < 2.0f && FMath::Abs(Sight.Z) < 2.0f);
 			Test->TestEqual(TEXT("ADS arms state"), Player->GetArmsState(), EStealthArmsState::Aim);
-			Capture(TEXT("Aim"));
+			Capture(*World, TEXT("Aim"));
 			Key(EKeys::LeftShift, true); Key(EKeys::W, true);
 			break;
 		}
@@ -116,6 +156,8 @@ public:
 			Key(EKeys::W, true); Key(EKeys::LeftShift, true);
 			break;
 		case 5:
+			Capture(*World, TEXT("Sprint"));
+			Resize(*World, 1888, 834);
 			Test->TestEqual(TEXT("Moving arms enter run"), Player->GetArmsState(), EStealthArmsState::Run);
 			Test->TestEqual(TEXT("Sprint speed restored"), Player->GetCharacterMovement()->MaxWalkSpeed, 650.0f);
 			Test->TestTrue(TEXT("Automatic footsteps retain player source owner"), Player->GetSoundEmitter()->GetLastEmittedEvent().SourceOwner == Player);
@@ -124,15 +166,18 @@ public:
 		case 6:
 			Test->TestTrue(TEXT("C toggles crouch"), Player->bIsCrouched);
 			Test->TestEqual(TEXT("Crouch arms state"), Player->GetArmsState(), EStealthArmsState::Crouch);
-			Capture(TEXT("Crouch"));
+			Capture(*World, TEXT("Crouch"));
 			Key(EKeys::RightMouseButton, true);
 			break;
 		case 7:
+			Capture(*World, TEXT("AimCrouch"));
+			Resize(*World, 1280, 720);
 			Test->TestEqual(TEXT("Crouched ADS speed reduced"), Player->GetCharacterMovement()->MaxWalkSpeedCrouched, 125.0f);
 			Key(EKeys::RightMouseButton, false); Tap(EKeys::C); Key(EKeys::LeftMouseButton, true);
 			Delay = 0.20f;
 			break;
 		case 8:
+			Capture(*World, TEXT("Fire"));
 			Test->TestTrue(TEXT("Held fire consumes rounds"), Player->GetAmmoInMagazine() < 30);
 			Test->TestEqual(TEXT("Player shots use Gunshot events"), Player->GetSoundEmitter()->GetLastEmittedEvent().Type, ESoundEventType::Gunshot);
 			Test->TestTrue(TEXT("Gunshot owner is the player"), Player->GetSoundEmitter()->GetLastEmittedEvent().SourceOwner == Player);
@@ -148,18 +193,26 @@ public:
 			Test->TestEqual(TEXT("Reload does not transfer ammo early"), Player->GetAmmoInMagazine(), AmmoBeforeReload);
 			Tap(EKeys::LeftMouseButton); Tap(EKeys::R);
 			Test->TestEqual(TEXT("Cannot fire during reload"), Player->GetAmmoInMagazine(), AmmoBeforeReload);
-			Capture(TEXT("Reload"));
+			Capture(*World, TEXT("Reload"));
 			Key(EKeys::RightMouseButton, true);
-			Delay = 2.0f;
+			Delay = 2.2f;
 			break;
 		case 10:
+			Capture(*World, TEXT("ReturnToAim"));
 			Test->TestFalse(TEXT("Reload completes"), Player->IsReloading());
 			Test->TestEqual(TEXT("Reload fills magazine at completion"), Player->GetAmmoInMagazine(), 30);
 			Test->TestEqual(TEXT("Reload transfers only missing rounds"), Player->GetReserveAmmo(), 90 - (30 - AmmoBeforeReload));
-			Test->TestTrue(TEXT("Held ADS resumes after reload"), Player->GetAimAlpha() > 0.85f);
+			Test->TestTrue(TEXT("Held ADS resumes after reload"), Player->GetAimAlpha() > 0.99f);
 			Key(EKeys::RightMouseButton, false); Tap(EKeys::LeftMouseButton); Tap(EKeys::R);
+			Delay = 1.03f; // Cancel with the magazine fully withdrawn.
 			break;
 		case 11:
+			Test->AddInfo(FString::Printf(TEXT("Sleeve margin %.2f cm, sight error %.2f cm, magazine error %.2f cm"),
+				-HighestSleeve, SightError, MagazineError));
+			Test->TestTrue(TEXT("Shoulders and elbows clear the sightline throughout transitions"), HighestSleeve < 0.);
+			Test->TestTrue(TEXT("Left wrist stays with the moving magazine"), ContactFrames > 0 && MagazineError < 2.);
+			Test->TestEqual(TEXT("Sampled magazine withdrawal, insertion and return"), PhaseIndex, int32(UE_ARRAY_COUNT(Phases)));
+			Test->TestTrue(TEXT("Firing in ADS keeps sights near center"), AimedFireFrames > 0 && SightError < 1.);
 			Tap(EKeys::Q);
 			Test->TestFalse(TEXT("Throwing cancels reload without blocking distraction"), Player->IsReloading());
 			Test->TestEqual(TEXT("Q still consumes a noise maker"), Player->GetNoiseMakerCount(), 2);
@@ -184,6 +237,8 @@ public:
 				}
 			}
 			if (!bThrownImpactObserved) { return false; }
+			Test->TestTrue(TEXT("Support hand returns after cancellation"), FVector::Dist(Arms->GetSocketLocation(TEXT("hand_l")),
+				Weapon->GetComponentTransform().TransformPosition(Player->GetForegripLocation())) < 3.f);
 			Tap(EKeys::E);
 			Test->TestTrue(TEXT("E still interacts using the first-person camera trace"), Mission->HasObjective());
 			PC->SetControlRotation(FRotator::ZeroRotator);
@@ -204,6 +259,7 @@ public:
 			Delay = 1.8f;
 			break;
 		case 14:
+			Resize(*World, 0, 0);
 			if (Player->GetCharacterMovement()->IsFalling()) { return false; }
 			Test->TestTrue(TEXT("Higher fall produces a stronger landing sound"), Player->GetLastLandingStrength() > SoftLanding);
 			Test->TestFalse(TEXT("Jump is disabled on this level"), Player->CanJump());
@@ -226,14 +282,39 @@ private:
 	float Delay = 0.0f;
 	double WallStageStarted = FPlatformTime::Seconds();
 
-	void Capture(const FString& Name) const
+	double HighestSleeve = -BIG_NUMBER, MagazineError = 0., SightError = 0.;
+	int32 AimedFireFrames = 0, ContactFrames = 0, PhaseIndex = 0;
+	bool bAimedShot = false;
+	static constexpr float Phases[] = {.25f, .34f, .47f, .63f, .76f, .88f};
+
+	static void Resize(UWorld& World, int32 Width, int32 Height)
 	{
-		if (!FParse::Param(FCommandLine::Get(), TEXT("nullrhi")))
+		auto* Client = World.GetGameViewport();
+		auto* VP = Client ? Client->GetGameViewport() : nullptr;
+		if (VP && !FParse::Param(FCommandLine::Get(), TEXT("nullrhi")))
 		{
-			const FString Directory = FPaths::ProjectSavedDir() / TEXT("CharacterPolish/Screenshots");
-			IFileManager::Get().MakeDirectory(*Directory, true);
-			FScreenshotRequest::RequestScreenshot(Directory / (Name + TEXT(".png")), false, false);
+			VP->SetFixedViewportSize(Width, Height);
 		}
+	}
+
+	void Capture(UWorld& World, const FString& Name) const
+	{
+		auto* Client = World.GetGameViewport();
+		auto* VP = Client ? Client->GetGameViewport() : nullptr;
+		if (!VP || FParse::Param(FCommandLine::Get(), TEXT("nullrhi"))) { return; }
+		const FIntPoint Size = VP->GetSizeXY();
+		TArray<FColor> Pixels;
+		if (!GetViewportScreenShot(VP, Pixels) || Pixels.Num() != Size.X * Size.Y)
+		{
+			Test->AddError(TEXT("Unable to capture first-person pose ") + Name);
+			return;
+		}
+		for (FColor& Pixel : Pixels) { Pixel.A = 255; }
+		TArray64<uint8> PNG;
+		FImageUtils::PNGCompressImageArray(Size.X, Size.Y, Pixels, PNG);
+		const FString Directory = FPaths::ProjectSavedDir() / TEXT("CharacterPolish/Screenshots");
+		IFileManager::Get().MakeDirectory(*Directory, true);
+		Test->TestTrue(TEXT("Saved pose ") + Name, FFileHelper::SaveArrayToFile(PNG, *(Directory / (Name + TEXT(".png")))));
 	}
 };
 

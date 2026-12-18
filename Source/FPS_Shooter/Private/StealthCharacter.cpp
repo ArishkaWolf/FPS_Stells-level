@@ -101,8 +101,10 @@ AStealthCharacter::AStealthCharacter()
 
 	TreatmentPouch = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("TreatmentPouch"));
 	TreatmentPouch->SetupAttachment(FirstPersonArms, TEXT("hand_l"));
-	TreatmentPouch->SetRelativeLocation(FVector(6, 1, -2));
-	TreatmentPouch->SetRelativeRotation(FRotator(0, 0, 12));
+	// Fit the pouch between the curled fingertips and thumb of the rifle grip.
+	TreatmentPouch->SetRelativeLocation(FVector(5.9, -3.93, -3.2));
+	TreatmentPouch->SetRelativeRotation(FRotationMatrix::MakeFromXY(
+		FVector(-.269, -.822, -.503), FVector(.612, .257, -.748)).Rotator());
 	TreatmentPouch->SetRelativeScale3D(FVector(.13, .07, .045));
 	TreatmentPouch->SetOnlyOwnerSee(true);
 	TreatmentPouch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -769,6 +771,7 @@ void AStealthCharacter::CalibrateWeapon()
 {
 	// Assault_Rifle_A points along model +Y. The old GripPoint socket was authored for SK_FPGun.
 	const FTransform Hand = FirstPersonArms->GetSocketTransform(TEXT("hand_r"), RTS_World);
+	RestGrip = FirstPersonArms->GetSocketTransform(TEXT("hand_r"), RTS_Component);
 	const FTransform OldGrip = FirstPersonArms->GetSocketTransform(TEXT("GripPoint"), RTS_World).GetRelativeTransform(Hand);
 	const FQuat WeaponWorldRotation = FRotationMatrix::MakeFromYZ(FollowCamera->GetForwardVector(), FollowCamera->GetUpVector()).ToQuat();
 	const FQuat GripRotation = Hand.GetRotation().Inverse() * WeaponWorldRotation * WeaponGripTransform.GetRotation();
@@ -782,7 +785,7 @@ void AStealthCharacter::CalibrateWeapon()
 void AStealthCharacter::RebuildAimArmsTransform()
 {
 	if (!WeaponMesh || !FirstPersonArms) { return; }
-	const FTransform WeaponInArms = GetWeaponToArmsTransform();
+	const FTransform WeaponInArms = GetWeaponInHand() * RestGrip;
 	const FQuat DesiredCameraRotation = FRotationMatrix::MakeFromYZ(FVector::ForwardVector, FVector::UpVector).ToQuat();
 	const FQuat ArmsRotation = DesiredCameraRotation * WeaponInArms.GetRotation().Inverse();
 	const FVector ArmsLocation = FVector(AimSightDistance, 0, 0) - ArmsRotation.RotateVector(WeaponInArms.TransformPosition(IronSightLocation));
@@ -798,7 +801,6 @@ FTransform AStealthCharacter::GetWeaponToArmsTransform() const
 
 void AStealthCharacter::UpdateFirstPersonPose(float DeltaSeconds)
 {
-	if (bIsAiming) { RebuildAimArmsTransform(); }
 	AimAlpha = FMath::FInterpTo(AimAlpha, bIsAiming ? 1.0f : 0.0f, DeltaSeconds, AimInterpSpeed);
 	CrouchAlpha = FMath::FInterpTo(CrouchAlpha, bIsCrouched ? 1.0f : 0.0f, DeltaSeconds, 9.0f);
 	FollowCamera->SetFieldOfView(bIsHiding ? FMath::FInterpTo(FollowCamera->FieldOfView, 58.f, DeltaSeconds, 8.f)
@@ -807,30 +809,39 @@ void AStealthCharacter::UpdateFirstPersonPose(float DeltaSeconds)
 	Target.Blend(FTransform(FQuat::Identity, HipArmsLocation), AimArmsTransform, AimAlpha);
 	FVector Offset(0, -CrouchAlpha, -2.0f * CrouchAlpha);
 	Offset *= 1.0f - AimAlpha;
-	const float TargetTilt = bIsReloading ? FMath::SmoothStep(0.0f, 0.16f, GetReloadProgress())
-		* (1.0f - FMath::SmoothStep(0.82f, 1.0f, GetReloadProgress())) : 0.0f;
+	const float Reload = GetReloadProgress();
+	const float TargetTilt = FMath::SmoothStep(0.f, .16f, Reload) * (1.f - FMath::SmoothStep(.82f, 1.f, Reload));
 	ReloadPoseTilt = FMath::FInterpTo(ReloadPoseTilt, TargetTilt, DeltaSeconds, 18.0f);
 	const float Heal = GetHealingProgress();
 	const float TargetHealingPose = FMath::SmoothStep(0.0f, 0.23f, Heal) * (1.0f - FMath::SmoothStep(0.76f, 1.0f, Heal));
 	HealingPoseWeight = FMath::FInterpTo(HealingPoseWeight, TargetHealingPose, DeltaSeconds, 16.0f);
-	Offset += FVector(13, -8, 12) * ReloadPoseTilt;
-	Offset += FVector(18, 8, -12) * HealingPoseWeight;
-	Offset += FVector(-4.0f, 0.0f, -3.0f) * HitFeedback;
+	// Give the supporting arm some weight as it pulls the magazine and seats it again.
+	const float Pull = FMath::SmoothStep(.2f, .34f, Reload) * (1.f - FMath::SmoothStep(.34f, .55f, Reload));
+	const float Seat = FMath::SmoothStep(.67f, .76f, Reload) * (1.f - FMath::SmoothStep(.76f, .84f, Reload));
+	Offset += FVector(7, -5, 10) * ReloadPoseTilt + FVector(0, -.5, 1.2) * (Seat - Pull);
+	Offset += FVector(5, 6, -6) * HealingPoseWeight;
+	Offset += FVector(-1.5f, 0.0f, -2.0f) * HitFeedback;
+	// A short, damped kick at the grip keeps the optics usable during a burst.
+	const float Age = GetShotAnimationAge();
+	const float Kick = FMath::SmoothStep(0.f, .035f, Age) * (1.f - FMath::SmoothStep(.035f, .15f, Age));
+	Offset.X -= Kick * FMath::Lerp(1.6f, .8f, AimAlpha);
+	const float Sprint = FMath::SmoothStep(WalkSpeed, SprintSpeed, float(GetVelocity().Size2D())) * (1.f - AimAlpha);
+	const float Rise = Kick * FMath::Lerp(1.35f, .45f, AimAlpha) + .85f * (Seat - Pull) - 4.5f * Sprint;
 	// Rotate around the grip, not the skeleton origin at the character's feet.
-	const FTransform HandInArms = FirstPersonArms->GetSocketTransform(TEXT("hand_r"), RTS_Component);
-	const FVector Pivot = HandInArms.GetLocation();
+	const FVector Pivot = RestGrip.GetLocation();
 	const FVector PivotInCamera = Target.TransformPosition(Pivot);
-	const FQuat TiltedRotation = FQuat::Slerp(FQuat::Identity, FQuat(FRotator(-23, 15, 14)), HealingPoseWeight)
-		* FQuat::Slerp(FQuat::Identity, FQuat(FRotator(2, -3, -12)), ReloadPoseTilt) * Target.GetRotation();
+	const FQuat TiltedRotation = FQuat(FRotator(Rise, 0, 0))
+		* FQuat::Slerp(FQuat::Identity, FQuat(FRotator(-16, 10, 14)), HealingPoseWeight)
+		* FQuat::Slerp(FQuat::Identity, FQuat(FRotator(-5, -19, 39)), ReloadPoseTilt) * Target.GetRotation();
 	Target.SetRotation(TiltedRotation);
 	Target.SetLocation(PivotInCamera - TiltedRotation.RotateVector(Pivot));
 	Target.AddToTranslation(Offset);
 	if (const USkeletalMesh* Rifle = WeaponMesh->GetSkeletalMeshAsset(); Rifle &&
 		(bIsReloading || ReloadPoseTilt > 0.01f || HealingPoseWeight > 0.01f))
 	{
-		const FBoxSphereBounds Bounds = Rifle->GetImportedBounds().TransformBy(GetWeaponToArmsTransform() * Target);
+		const FBoxSphereBounds Bounds = Rifle->GetImportedBounds().TransformBy(GetWeaponInHand() * RestGrip * Target);
 		const double RearDepth = Bounds.Origin.X - Bounds.BoxExtent.X;
-		const double Clearance = GEngine->NearClipPlane + 6.0;
+		const double Clearance = GEngine->NearClipPlane + 2.0;
 		Target.AddToTranslation(FVector(FMath::Max(0.0, Clearance - RearDepth), 0, 0));
 	}
 	FirstPersonArms->SetRelativeTransform(Target);
@@ -840,7 +851,7 @@ FVector AStealthCharacter::GetMagazineGripLocation() const
 {
 	if (!WeaponMesh->DoesSocketExist(TEXT("Clip_Bone"))) { return MagazineGripLocation; }
 	const FVector Clip = WeaponMesh->GetSocketTransform(TEXT("Clip_Bone"), RTS_Component).GetLocation();
-	return Clip + FVector(4.0, 0.0, -6.0);
+	return Clip + FVector(5.0, -3.0, -6.0);
 }
 
 float AStealthCharacter::GetReloadProgress() const

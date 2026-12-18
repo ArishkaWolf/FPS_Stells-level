@@ -104,6 +104,8 @@ public:
 	UAnimSequence* GetArmsRunAnimation() const { return ArmsRunAnimation; }
 	UAnimSequence* GetArmsFireAnimation() const { return ArmsFireAnimation; }
 	FTransform GetWeaponToArmsTransform() const;
+	const FTransform& GetRestGrip() const { return RestGrip; }
+	FTransform GetWeaponInHand() const { return WeaponMesh->GetRelativeTransform(); }
 	FVector GetMagazineGripLocation() const;
 	FVector GetForegripLocation() const { return ForegripLocation; }
 	FVector GetIronSightLocation() const { return IronSightLocation; }
@@ -215,14 +217,14 @@ protected:
 	float AimCrouchSpeed = 125.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon|Aim")
-	FVector HipArmsLocation = FVector(-30.0f, 0.0f, -150.0f);
+	FVector HipArmsLocation = FVector(7.0f, 3.0f, -154.0f);
 
 	// Model-space point on top of the receiver, aligned to the camera when aiming.
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon|Aim")
-	FVector IronSightLocation = FVector(0.0f, -10.0f, 20.0f);
+	FVector IronSightLocation = FVector(0.0f, -10.0f, 19.55f);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon|Aim", meta=(ClampMin="15.0"))
-	float AimSightDistance = 40.0f;
+	float AimSightDistance = 30.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon")
 	FTransform WeaponGripTransform;
@@ -232,7 +234,7 @@ protected:
 	FVector MagazineGripLocation = FVector(0.0f, 12.0f, -7.0f);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon")
-	FVector ForegripLocation = FVector(0.0f, 32.0f, 3.0f);
+	FVector ForegripLocation = FVector(5.0f, 25.0f, 2.5f);
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Weapon", meta=(ClampMin="0.2"))
 	float ReloadDuration = 2.2f;
@@ -321,6 +323,7 @@ private:
 	float PeakFallSpeed = 0.0f;
 	float LastLandingStrength = 0.0f;
 	FTransform AimArmsTransform;
+	FTransform RestGrip;
 	float TimeUntilNextShot = 0.0f;
 	float FireAnimationTimeRemaining = 0.0f;
 	int32 AmmoInMagazine = 0;
